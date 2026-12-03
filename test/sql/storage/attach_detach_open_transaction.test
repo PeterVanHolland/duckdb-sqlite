@@ -1,0 +1,49 @@
+# name: test/sql/storage/attach_detach_open_transaction.test
+# description: An open transaction keeps reading a detached database after another one took its name
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_detach_open_transaction_1.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.t AS SELECT 1 AS i
+
+statement ok
+ATTACH '{TEST_DIR}/attach_detach_open_transaction_2.db' AS other (TYPE SQLITE)
+
+statement ok
+CREATE TABLE other.t AS SELECT 2 AS i
+
+statement ok
+DETACH other
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT i FROM s.t
+----
+1
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH '{TEST_DIR}/attach_detach_open_transaction_2.db' AS s (TYPE SQLITE)
+
+# the transaction still reads the database it started on
+query I con1
+SELECT i FROM s.t
+----
+1
+
+statement ok con1
+COMMIT
+
+# a new transaction reads the database that has the name now
+query I con1
+SELECT i FROM s.t
+----
+2
