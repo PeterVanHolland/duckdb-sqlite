@@ -19,6 +19,7 @@
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
@@ -27,6 +28,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
+#include "utf8proc_wrapper.hpp"
 #include <cmath>
 
 namespace duckdb {
@@ -306,6 +308,39 @@ static timestamp_t ConvertTimestampFloat(sqlite3_stmt *stmt, int col) {
 	return Timestamp::FromEpochMicroSeconds(timestamp_micros);
 }
 
+//! Bytes for an error message - as they are if they are valid UTF-8, otherwise escaped like a BLOB
+static string SqliteEscapeBytes(const char *data, idx_t size) {
+	if (Utf8Proc::IsValid(data, size)) {
+		return string(data, size);
+	}
+	return Blob::ToString(string_t(data, UnsafeNumericCast<uint32_t>(size)));
+}
+
+//! Reads a text into a VARCHAR vector - SQLite does not check that a text is valid UTF-8, a VARCHAR of DuckDB has to be
+static string_t SqliteReadText(sqlite3_stmt *stmt, int col, Vector &out_vec) {
+	auto data = const_char_ptr_cast(sqlite3_column_text(stmt, col));
+	if (!data) {
+		// the value is not NULL - SQLite could not allocate its text
+		throw OutOfMemoryException("SQLite could not allocate the text of a value");
+	}
+	auto size = NumericCast<idx_t>(sqlite3_column_bytes(stmt, col));
+	if (!Utf8Proc::IsValid(data, size)) {
+		// the message shows the start of the text
+		static constexpr idx_t PREVIEW_SIZE = 64;
+		auto preview_size = size > PREVIEW_SIZE ? PREVIEW_SIZE : size;
+		auto preview = Blob::ToString(string_t(data, UnsafeNumericCast<uint32_t>(preview_size)));
+		string cut;
+		if (preview_size < size) {
+			cut = " (the first " + to_string(preview_size) + " of " + to_string(size) + " bytes)";
+		}
+		auto name = sqlite3_column_name(stmt, col);
+		throw InvalidInputException("Invalid unicode in column \"%s\": the text \"%s\"%s is not valid UTF-8\n* Use "
+		                            "sqlite_query with column_types to read the column as BLOB",
+		                            SqliteEscapeBytes(name ? name : "", name ? strlen(name) : 0), preview, cut);
+	}
+	return StringVector::AddString(out_vec, data, size);
+}
+
 //! Read a value of a typed sqlite_query result - values of other storage classes are converted to the column type
 static void SqliteReadTypedValue(sqlite3_stmt *stmt, int col, int sqlite_column_type, Vector &out_vec, idx_t out_idx) {
 	auto &type = out_vec.GetType();
@@ -330,8 +365,7 @@ static void SqliteReadTypedValue(sqlite3_stmt *stmt, int col, int sqlite_column_
 		break;
 	case LogicalTypeId::VARCHAR:
 		if (sqlite_column_type == SQLITE_TEXT) {
-			FlatVector::GetDataMutable<string_t>(out_vec)[out_idx] = StringVector::AddString(
-			    out_vec, const_char_ptr_cast(sqlite3_column_text(stmt, col)), sqlite3_column_bytes(stmt, col));
+			FlatVector::GetDataMutable<string_t>(out_vec)[out_idx] = SqliteReadText(stmt, col, out_vec);
 			return;
 		}
 		break;
@@ -463,8 +497,7 @@ static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChu
 					break;
 				case LogicalTypeId::VARCHAR:
 					stmt.CheckTypeMatches(bind_data, sqlite_column_type, SQLITE_TEXT, col_idx);
-					FlatVector::GetDataMutable<string_t>(out_vec)[out_idx] = StringVector::AddString(
-					    out_vec, (const char *)sqlite3_column_text(raw, col), sqlite3_column_bytes(raw, col));
+					FlatVector::GetDataMutable<string_t>(out_vec)[out_idx] = SqliteReadText(raw, col, out_vec);
 					break;
 				case LogicalTypeId::DATE:
 					if (sqlite_column_type == SQLITE_INTEGER) {
