@@ -1,0 +1,613 @@
+# name: test/sql/remote_pushdown/remote_pushdown_nul_byte.test
+# description: SQLite's length, substr, GLOB, unicode and trim stop at a NUL byte of a string, its replace replaces nothing for a string to replace that starts with one - the remote pushdown computes on the whole string like DuckDB
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_nul_byte.db' AS l (TYPE SQLITE)
+
+statement ok
+CREATE TABLE l.t (k INTEGER, s VARCHAR, u VARCHAR)
+
+# 'a', NUL, 'b' and other strings with NUL bytes, also with characters that are special in a pattern
+statement ok
+INSERT INTO l.t VALUES (1, 'a' || chr(0) || 'b', 'b'), (2, 'a', 'a'), (3, chr(0), chr(0)), (4, 'a' || chr(0), 'a'), (5, 'ab', 'b'), (6, chr(0) || 'ab', 'ab'), (7, 'é' || chr(0) || 'ü', 'ü'), (8, NULL, 'x'), (9, '', ''), (10, 'ab' || chr(0) || 'cd' || chr(0) || 'ef', chr(0) || 'ef'), (11, '50%_*?[' || chr(0) || 'x', NULL), (12, chr(0) || '%_*?[', '%_')
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_nul_byte.db' AS s (TYPE SQLITE)
+
+# the results are the same with and without remote pushdown
+foreach db l s
+
+query IIIIIIIII
+SELECT k, length(s), char_length(s), hex(substr(s, 2)), hex(substring(s, 1, 2)), hex(left(s, 2)), hex(right(s, 2)), ascii(s), unicode(s) FROM {db}.t ORDER BY k
+----
+1	3	3	0062	6100	6100	0062	97	97
+2	1	1	(empty)	61	61	61	97	97
+3	1	1	(empty)	00	00	00	0	0
+4	2	2	00	6100	6100	6100	97	97
+5	2	2	62	6162	6162	6162	97	97
+6	3	3	6162	0061	0061	6162	0	0
+7	3	3	00C3BC	C3A900	C3A900	00C3BC	233	233
+8	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+9	0	0	(empty)	(empty)	(empty)	(empty)	0	-1
+10	8	8	62006364006566	6162	6162	6566	97	97
+11	9	9	30255F2A3F5B0078	3530	3530	0078	53	53
+12	6	6	255F2A3F5B	0025	0025	3F5B	0	0
+
+query IIIIIIIII
+SELECT k, s LIKE '%b', s LIKE 'a%', s LIKE '%b%', s LIKE 'a_b', s LIKE 'a', s NOT LIKE '%b', s LIKE '%', s LIKE 'a%b' FROM {db}.t ORDER BY k
+----
+1	true	true	true	true	false	false	true	true
+2	false	true	false	false	true	true	true	false
+3	false	false	false	false	false	true	true	false
+4	false	true	false	false	false	true	true	false
+5	true	true	true	false	false	false	true	true
+6	true	false	true	false	false	false	true	false
+7	false	false	false	false	false	true	true	false
+8	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+9	false	false	false	false	false	true	true	false
+10	false	true	true	false	false	true	true	false
+11	false	false	false	false	false	true	true	false
+12	false	false	false	false	false	true	true	false
+
+query IIIIIIIII
+SELECT k, s LIKE '%a%b%', s LIKE 'a_%', s LIKE '%ef', s LIKE '%ü', s LIKE '%*%', s LIKE '_', ends_with(s, 'ef'), suffix(s, 'ü') FROM {db}.t ORDER BY k
+----
+1	true	true	false	false	false	false	false	false
+2	false	false	false	false	false	true	false	false
+3	false	false	false	false	false	true	false	false
+4	false	true	false	false	false	false	false	false
+5	true	true	false	false	false	false	false	false
+6	true	false	false	false	false	false	false	false
+7	false	false	false	true	false	false	false	true
+8	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+9	false	false	false	false	false	false	false	false
+10	true	true	true	false	false	false	true	false
+11	false	false	false	false	true	false	false	false
+12	false	false	false	false	true	false	false	false
+
+query IIIIIIIIIII
+SELECT k, s LIKE 'ab', s LIKE '', s LIKE 'ab%ef', s LIKE 'ab_cd%', s LIKE 'a%%', s NOT LIKE 'a_b%', upper(s) LIKE 'A_B%', s GLOB 'ab*ef', s LIKE 'a%b%', s LIKE '%a%b' FROM {db}.t ORDER BY k
+----
+1	false	false	false	false	true	false	true	false	true	true
+2	false	false	false	false	true	true	false	false	false	false
+3	false	false	false	false	false	true	false	false	false	false
+4	false	false	false	false	true	true	false	false	false	false
+5	true	false	false	false	true	true	false	false	true	true
+6	false	false	false	false	false	true	false	false	false	true
+7	false	false	false	false	false	true	false	false	false	false
+8	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+9	false	true	false	false	false	true	false	false	false	false
+10	false	false	true	true	true	true	false	true	true	false
+11	false	false	false	false	false	true	false	false	false	false
+12	false	false	false	false	false	true	false	false	false	false
+
+query IIIIIIII
+SELECT k, s LIKE '50$%$_*?[%' ESCAPE '$', s LIKE '%$%$_*?[' ESCAPE '$', s LIKE '%*?[', s LIKE '%?[%', s LIKE '50!%!_*?[_x' ESCAPE '!', s LIKE '50%x', s LIKE '%$_*%' ESCAPE '$' FROM {db}.t ORDER BY k
+----
+1	false	false	false	false	false	false	false
+2	false	false	false	false	false	false	false
+3	false	false	false	false	false	false	false
+4	false	false	false	false	false	false	false
+5	false	false	false	false	false	false	false
+6	false	false	false	false	false	false	false
+7	false	false	false	false	false	false	false
+8	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+9	false	false	false	false	false	false	false
+10	false	false	false	false	false	false	false
+11	true	false	false	true	true	true	true
+12	false	true	true	true	false	false	true
+
+query IIII
+SELECT k, v LIKE 'A_B%', w LIKE 'a_b%', w LIKE 'ab%ef' FROM (SELECT k, upper(s) AS v, s AS w FROM {db}.t) q ORDER BY k
+----
+1	true	true	false
+2	false	false	false
+3	false	false	false
+4	false	false	false
+5	false	false	false
+6	false	false	false
+7	false	false	false
+8	NULL	NULL	NULL
+9	false	false	false
+10	false	false	true
+11	false	false	false
+12	false	false	false
+
+query IIIIIIIII
+SELECT k, s GLOB '*b', s GLOB 'a*', s GLOB '*b*', s GLOB 'a', starts_with(s, 'a'), suffix(s, 'b'), ends_with(s, ''), prefix(s, '') FROM {db}.t ORDER BY k
+----
+1	true	true	true	false	true	true	true	true
+2	false	true	false	true	true	false	true	true
+3	false	false	false	false	false	false	true	true
+4	false	true	false	false	true	false	true	true
+5	true	true	true	false	true	true	true	true
+6	true	false	true	false	false	true	true	true
+7	false	false	false	false	false	false	true	true
+8	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+9	false	false	false	false	false	false	true	true
+10	false	true	true	false	true	false	true	true
+11	false	false	false	false	false	false	true	true
+12	false	false	false	false	false	false	true	true
+
+query IIIIII
+SELECT k, starts_with(s, u), ends_with(s, u), s LIKE '%' || u, hex(concat_ws('-', s, u)), hex(concat_ws(u, s, 'x')) FROM {db}.t ORDER BY k
+----
+1	false	true	true	6100622D62	6100626278
+2	true	true	true	612D61	616178
+3	true	true	true	002D00	000078
+4	true	false	false	61002D61	61006178
+5	false	true	true	61622D62	61626278
+6	false	true	true	0061622D6162	006162616278
+7	false	true	true	C3A900C3BC2DC3BC	C3A900C3BCC3BC78
+8	NULL	NULL	NULL	78	78
+9	true	true	true	2D	78
+10	false	true	true	61620063640065662D006566	616200636400656600656678
+11	NULL	NULL	NULL	3530255F2A3F5B0078	NULL
+12	false	false	true	00255F2A3F5B2D255F	00255F2A3F5B255F78
+
+query IIIII
+SELECT k, length(s || u), hex(substr(s || u, 2, 3)), hex(left(upper(s), 2)), length(right(s, 1)) FROM {db}.t ORDER BY k
+----
+1	4	006262	4100	1
+2	2	61	41	1
+3	2	00	00	1
+4	3	0061	4100	1
+5	3	6262	4142	1
+6	5	616261	0041	1
+7	4	00C3BCC3BC	C38900	1
+8	NULL	NULL	NULL	NULL
+9	0	(empty)	(empty)	0
+10	11	620063	4142	1
+11	NULL	NULL	3530	1
+12	8	255F2A	0025	1
+
+query IIIII
+SELECT k, hex(substr(s, k + 4294967294)), hex(substr(s, 1, k + 4294967294)), hex(left(s, k + 4294967294)), hex(right(s, k + 4294967295)) FROM {db}.t WHERE k = 1 ORDER BY k
+----
+1	(empty)	610062	610062	610062
+
+query II
+SELECT k, hex(trim(u, s)) FROM {db}.t ORDER BY k
+----
+1	(empty)
+2	(empty)
+3	(empty)
+4	(empty)
+5	(empty)
+6	(empty)
+7	(empty)
+8	NULL
+9	(empty)
+10	(empty)
+11	NULL
+12	(empty)
+
+query II
+SELECT k, hex(ltrim(s, u)) FROM {db}.t ORDER BY k
+----
+1	610062
+2	(empty)
+3	(empty)
+4	00
+5	6162
+6	006162
+7	C3A900C3BC
+8	NULL
+9	(empty)
+10	6162006364006566
+11	NULL
+12	00255F2A3F5B
+
+query II
+SELECT k, hex(rtrim(s, u)) FROM {db}.t ORDER BY k
+----
+1	6100
+2	(empty)
+3	(empty)
+4	6100
+5	61
+6	00
+7	C3A900
+8	NULL
+9	(empty)
+10	6162006364
+11	NULL
+12	00255F2A3F5B
+
+query II
+SELECT k, hex(replace(s, u, 'z')) FROM {db}.t ORDER BY k
+----
+1	61007A
+2	7A
+3	7A
+4	7A00
+5	617A
+6	007A
+7	C3A9007A
+8	NULL
+9	(empty)
+10	61620063647A
+11	NULL
+12	007A2A3F5B
+
+query IIIIII
+SELECT k, hex(replace(s, 'a', 'xy')), hex(trim(s, 'ab')), hex(ltrim(s, 'a')), hex(rtrim(s, 'b')), hex(replace(s, 'b', u)) FROM {db}.t ORDER BY k
+----
+1	78790062	00	0062	6100	610062
+2	7879	(empty)	(empty)	61	61
+3	00	00	00	00	00
+4	787900	00	00	6100	6100
+5	787962	(empty)	62	61	6162
+6	00787962	00	006162	0061	00616162
+7	C3A900C3BC	C3A900C3BC	C3A900C3BC	C3A900C3BC	C3A900C3BC
+8	NULL	NULL	NULL	NULL	NULL
+9	(empty)	(empty)	(empty)	(empty)	(empty)
+10	787962006364006566	006364006566	62006364006566	6162006364006566	61006566006364006566
+11	3530255F2A3F5B0078	3530255F2A3F5B0078	3530255F2A3F5B0078	3530255F2A3F5B0078	NULL
+12	00255F2A3F5B	00255F2A3F5B	00255F2A3F5B	00255F2A3F5B	00255F2A3F5B
+
+query II
+SELECT count(*), sum(k) FROM {db}.t WHERE length(s) = 1
+----
+2	5
+
+query II
+SELECT count(*), sum(k) FROM {db}.t WHERE s NOT LIKE '%b'
+----
+8	58
+
+query II
+SELECT count(*), sum(k) FROM {db}.t WHERE substr(s, 1, 1) = 'a' AND length(s) > 1
+----
+4	20
+
+query II
+SELECT count(*), sum(k) FROM {db}.t WHERE suffix(s, 'b') OR left(s, 2) = 'a'
+----
+4	14
+
+query II
+SELECT length(s), count(*) FROM {db}.t GROUP BY length(s) ORDER BY 1
+----
+0	1
+1	2
+2	2
+3	3
+6	1
+8	1
+9	1
+NULL	1
+
+query II
+SELECT count(*), sum(k) FROM {db}.t WHERE s LIKE 'a_b%'
+----
+1	1
+
+query II
+SELECT count(*), sum(k) FROM {db}.t WHERE k > 0 AND (s LIKE 'ab%ef' OR NOT (s GLOB 'a*b'))
+----
+9	64
+
+query II
+SELECT count(*), sum(k) FROM (SELECT k, upper(s) AS v, s AS w FROM {db}.t) q WHERE v LIKE 'A_B%' OR w LIKE 'ab_c%'
+----
+2	11
+
+query II
+SELECT count(*), sum(k) FROM {db}.t WHERE s LIKE '50!%!_*?[_x' ESCAPE '!' OR s NOT LIKE '_%'
+----
+2	20
+
+query II
+SELECT a.k, b.k FROM {db}.t a JOIN {db}.t b ON a.k + 1 = b.k AND a.s LIKE 'a_%' ORDER BY 1, 2
+----
+1	2
+4	5
+5	6
+10	11
+
+query II
+SELECT hex(s), count(*) FROM {db}.t GROUP BY s HAVING s LIKE 'a_%' ORDER BY 1
+----
+6100	1
+610062	1
+6162	1
+6162006364006566	1
+
+query II
+SELECT hex(u), count(*) FROM {db}.t GROUP BY u HAVING max(s) LIKE 'a_%' ORDER BY 1
+----
+006566	1
+61	2
+62	2
+
+query I
+SELECT k FROM (SELECT k, s LIKE 'a_b%' AS ok FROM {db}.t) q WHERE ok ORDER BY k
+----
+1
+
+query II
+SELECT count(*), sum(k) FROM {db}.t WHERE CAST(s LIKE 'a_%' AS BOOLEAN)
+----
+4	20
+
+query I
+SELECT count(*) FROM (SELECT (SELECT 'axb' FROM (SELECT upper(s) AS v FROM {db}.t) q1 WHERE v LIKE 'A_B%' LIMIT 1) AS v FROM {db}.t) q2 WHERE v LIKE 'a_b%'
+----
+12
+
+# DuckDB's errors for an offset or a length that is out of range
+statement error
+SELECT k, substr(s, k + 4294967295) FROM {db}.t WHERE k = 1 ORDER BY k
+----
+Substring offset outside of supported range
+
+statement error
+SELECT k, substr(s, 1, k + 4294967295) FROM {db}.t WHERE k = 1 ORDER BY k
+----
+Substring length outside of supported range
+
+statement error
+SELECT k, substr(s, k + 4294967295, 0) FROM {db}.t WHERE k = 1 ORDER BY k
+----
+Substring offset outside of supported range
+
+statement error
+SELECT k, left(s, k + 4294967295) FROM {db}.t WHERE k = 1 ORDER BY k
+----
+Substring length outside of supported range
+
+statement error
+SELECT k, substr(s, 4294967296) FROM {db}.t ORDER BY k
+----
+Substring offset outside of supported range
+
+endloop
+
+# the functions of the extension compute on the whole string
+query II
+EXPLAIN SELECT k, length(s), substr(s, 2), substring(s, 1, 2), left(s, 2), right(s, 2) FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_length\("s"\).*duckdb_substring\("s", 2\).*duckdb_substring\("s", 1, 2\).*duckdb_left\("s", 2\).*duckdb_right\("s", 2\).*
+
+# a pattern that is a prefix stays a GLOB, which can use an index: a prefix has no NUL byte
+query II
+EXPLAIN SELECT k, s LIKE 'a%', s LIKE '%', s GLOB 'a*', starts_with(s, 'a'), prefix(s, ''), s LIKE 'a%%' FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\("s" GLOB 'a\*'\).*\("s" GLOB '\*'\).*\("s" GLOB 'a\*'\).*\("s" GLOB 'a\*'\).*\("s" GLOB '\*'\).*, \("s" GLOB 'a\*'\) AS "\(s ~~ 'a%%'\)".*
+
+# a pattern without a wildcard is a comparison
+query II
+EXPLAIN SELECT k, s LIKE 'ab', s GLOB 'a', s LIKE '' FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\("s" = 'ab'\).*\("s" = 'a'\).*\("s" = ''\).*
+
+# the end of the bytes, and a search in the whole string
+query II
+EXPLAIN SELECT k, s LIKE '%b', suffix(s, 'b'), s GLOB '*b', s LIKE '%b%', s GLOB '*b*', s LIKE '%*%', s LIKE '%ü' FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(substr\(CAST\("s" AS BLOB\), -1\) = X'62'\).*\(substr\(CAST\("s" AS BLOB\), -1\) = X'62'\).*\(substr\(CAST\("s" AS BLOB\), -1\) = X'62'\).*\(instr\("s", 'b'\) > 0\).*\(instr\("s", 'b'\) > 0\).*\(instr\("s", '\*'\) > 0\).*\(substr\(CAST\("s" AS BLOB\), -2\) = X'C3BC'\).*
+
+# a function matches other patterns
+query II
+EXPLAIN SELECT k, s LIKE 'a_b', s LIKE 'a%b', s GLOB 'ab*ef', s NOT LIKE 'a_b%' FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, duckdb_like\("s", 'a_b'\).*, duckdb_like\("s", 'a%b'\).*, duckdb_glob\("s", 'ab\*ef'\).*, \(NOT duckdb_like\("s", 'a_b%'\)\).*
+
+query II
+EXPLAIN SELECT k, s LIKE '%a%b%', s LIKE '_', upper(s) LIKE 'A_B%', s GLOB 'a?b' FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, duckdb_like\("s", '%a%b%'\).*, duckdb_like\("s", '_'\).*, duckdb_like\(duckdb_upper\("s"\), 'A_B%'\).*, duckdb_glob\("s", 'a\?b'\).*
+
+# as a term of a WHERE, ON or HAVING clause the function of a column follows a GLOB for the start of the pattern:
+# SQLite can search an index for it, also through a subquery, and can skip the function when the GLOB is false
+query II
+EXPLAIN SELECT k FROM s.t WHERE k > 0 AND (s LIKE 'a_b%' OR NOT (s GLOB 'ab*ef')) ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(\("s" GLOB 'a\*'\) AND duckdb_like\("s", 'a_b%'\)\) OR \(NOT \(\("s" GLOB 'ab\*'\) AND duckdb_glob\("s", 'ab\*ef'\)\)\).*
+
+query II
+EXPLAIN SELECT k FROM (SELECT k, upper(s) AS v, s AS w FROM s.t) q WHERE v LIKE 'A_B%' OR w LIKE 'ab_c%' ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(\("v" GLOB 'A\*'\) AND duckdb_like\("v", 'A_B%'\)\) OR \(\("w" GLOB 'ab\*'\) AND duckdb_like\("w", 'ab_c%'\)\).*
+
+query II
+EXPLAIN WITH c AS (SELECT k, s FROM s.t) SELECT k FROM c WHERE s NOT LIKE 'a_b%' ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(NOT \(\("s" GLOB 'a\*'\) AND duckdb_like\("s", 'a_b%'\)\)\).*
+
+query II
+EXPLAIN SELECT a.k FROM s.t a JOIN s.t b ON a.k = b.k AND a.s LIKE 'a_b%' ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.* ON \(\("a"."k" = "b"."k"\) AND \(\("a"."s" GLOB 'a\*'\) AND duckdb_like\("a"."s", 'a_b%'\)\)\).*
+
+query II
+EXPLAIN SELECT a.k FROM s.t a SEMI JOIN s.t b ON a.k = b.k AND a.s LIKE 'a_b%' ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*EXISTS.* AND \(\("a"."s" GLOB 'a\*'\) AND duckdb_like\("a"."s", 'a_b%'\)\)\).*
+
+query II
+EXPLAIN UPDATE s.t SET u = 'x' WHERE s LIKE 'a_b%' AND k > 100
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\(\("s" GLOB 'a\*'\) AND duckdb_like\("s", 'a_b%'\)\) AND \("k" > 100\)\).*
+
+query II
+EXPLAIN DELETE FROM s.t WHERE s LIKE 'ab_c%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("s" GLOB 'ab\*'\) AND duckdb_like\("s", 'ab_c%'\)\).*
+
+query II
+EXPLAIN DELETE FROM s.t USING s.t b WHERE s.t.k = b.k AND b.s LIKE 'zz_c%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*EXISTS.* AND \(\("b"."s" GLOB 'zz\*'\) AND duckdb_like\("b"."s", 'zz_c%'\)\)\).*
+
+query II
+EXPLAIN SELECT s, count(*) FROM s.t GROUP BY s HAVING s LIKE 'a_b%' ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*HAVING \(\("s" GLOB 'a\*'\) AND duckdb_like\("s", 'a_b%'\)\).*
+
+# not for a pattern that starts with a wildcard, not for an expression inside a term, and not for a string that is not
+# a column, which would be written twice
+query II
+EXPLAIN SELECT k FROM s.t WHERE s LIKE '%a%b%' OR s LIKE '_' ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(duckdb_like\("s", '%a%b%'\) OR duckdb_like\("s", '_'\)\).*
+
+query II
+EXPLAIN SELECT k FROM s.t WHERE CASE WHEN s LIKE 'a_b%' THEN k ELSE 0 END > 0 ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHEN duckdb_like\("s", 'a_b%'\) THEN.*
+
+query II
+EXPLAIN SELECT k FROM s.t WHERE upper(s) LIKE 'A_B%' ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE duckdb_like\(duckdb_upper\("s"\), 'A_B%'\).*
+
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE s LIKE 'a_b%'), max(k) FROM s.t
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*FILTER \(WHERE duckdb_like\("s", 'a_b%'\)\).*
+
+query II
+EXPLAIN SELECT u, count(*) FROM s.t GROUP BY u HAVING max(s) LIKE 'a_b%' ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*HAVING duckdb_like\(max\("s"\), 'a_b%'\).*
+
+query II
+EXPLAIN SELECT k FROM (SELECT k, s LIKE 'a_b%' AS ok FROM s.t) q WHERE ok ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, duckdb_like\("s", 'a_b%'\) AS "ok".*
+
+# characters that are special in a GLOB pattern are in brackets, or part of the string that is compared
+query II
+EXPLAIN SELECT k, s LIKE '50$%$_*?[%' ESCAPE '$', s LIKE '%*?[', s LIKE '%?[%' FROM s.t WHERE s LIKE '50!%!_*?[_x' ESCAPE '!' ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\("s" GLOB '50%_\[\*\]\[\?\]\[\[\]\*'\).*\(substr\(CAST\("s" AS BLOB\), -3\) = X'2A3F5B'\).*\(instr\("s", '\?\['\) > 0\).*WHERE \(\("s" GLOB '50%_\[\*\]\[\?\]\[\[\]\*'\) AND duckdb_like\("s", '50!%!_\*\?\[_x', '!'\)\).*
+
+query II
+EXPLAIN SELECT k, starts_with(s, u), ends_with(s, u), concat_ws(u, s, 'x') FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(substr\(CAST\("s" AS BLOB\), 1, length\(CAST\("u" AS BLOB\)\)\) = CAST\("u" AS BLOB\)\).*ELSE substr\(CAST\("s" AS BLOB\), -length\(CAST\("u" AS BLOB\)\)\) = CAST\("u" AS BLOB\) END.*CAST\(substr\(CAST\(COALESCE\("u" \|\| "s", ''\) \|\| COALESCE\("u" \|\| 'x', ''\) AS BLOB\), length\(CAST\("u" AS BLOB\)\) \+ 1\) AS TEXT\).*
+
+# SQLite's unicode is NULL for a string that is empty or starts with a NUL byte
+query II
+EXPLAIN SELECT k, ascii(s), unicode(s) FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*coalesce\(unicode\("s"\), CASE WHEN "s" = '' THEN 0 WHEN "s" IS NOT NULL THEN 0 END\).*coalesce\(unicode\("s"\), CASE WHEN "s" = '' THEN -1 WHEN "s" IS NOT NULL THEN 0 END\).*
+
+# SQLite reads the characters to trim only up to a NUL byte, and replaces nothing when the string to replace starts
+# with one: executed locally
+foreach expression trim(u,s) ltrim(s,u) rtrim(s,u) replace(s,u,'z')
+
+query II
+EXPLAIN SELECT k, {expression} FROM s.t ORDER BY k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+endloop
+
+query II
+EXPLAIN SELECT k, trim(s, 'ab'), ltrim(s, 'a'), rtrim(s, 'b'), replace(s, 'b', u), ltrim(s) FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*trim\("s", 'ab'\).*ltrim\("s", 'a'\).*rtrim\("s", 'b'\).*replace\("s", 'b', "u"\).*ltrim\("s"\).*
+
+# the functions, called directly
+query IIIIIIIIII
+SELECT * FROM sqlite_query(s, 'SELECT duckdb_length(''aéb''), duckdb_length(NULL), duckdb_substring(''aébc'', 2, 2), duckdb_substring(''aébc'', 3), duckdb_substring(''ab'', 5), duckdb_left(''aébc'', 2), duckdb_left(''ab'', 0), duckdb_right(''aébc'', 3), duckdb_right(''ab'', 5), duckdb_right(''ab'', 4294967296)')
+----
+3	NULL	éb	bc	(empty)	aé	(empty)	ébc	ab	ab
+
+statement error
+SELECT * FROM sqlite_query(s, 'SELECT duckdb_left(''ab'', 4294967296)')
+----
+Substring length outside of supported range
+
+statement error
+SELECT * FROM sqlite_query(s, 'SELECT duckdb_substring(''ab'', 4294967296, 0)')
+----
+Substring offset outside of supported range
+
+# bytes in front of the first character are not part of a substring, as in DuckDB
+query IIII
+SELECT * FROM sqlite_query(s, 'SELECT hex(duckdb_substring(v, 1)), hex(duckdb_left(v, 1)), hex(duckdb_right(v, 3)), hex(duckdb_substring(v, 2, 1)) FROM (SELECT CAST(X''806162'' AS TEXT) AS v)')
+----
+6162	61	6162	62
+
+# a view is stored with the functions of SQLite, and a query on it computes on the whole string
+statement ok
+CREATE VIEW s.v AS SELECT k, length(s) AS n, s LIKE '%b' AS m, substr(s, 2) AS r, ascii(s) AS a, starts_with(s, u) AS p, ends_with(s, u) AS e, concat_ws('-', s, u) AS c FROM s.t
+
+query I
+SELECT sql FROM sqlite_query(l, 'SELECT sql FROM sqlite_master WHERE name = ''v''')
+----
+CREATE VIEW "v" AS SELECT "k", length("s") AS "n", ("s" GLOB '*b') AS "m", substr("s", 2) AS "r", (CASE WHEN "s" = '' THEN 0 ELSE unicode("s") END) AS "a", (substr("s", 1, length("u")) = "u") AS "p", (CASE WHEN length("u") = 0 THEN "s" = "s" ELSE substr("s", -length("u")) = "u" END) AS "e", substr(COALESCE('-' || "s", '') || COALESCE('-' || "u", ''), length('-') + 1) AS "c" FROM "t"
+
+query IIIIIIII
+SELECT k, n, m, hex(r), a, p, e, hex(c) FROM s.v WHERE k IN (1, 3, 6, 10, 11) ORDER BY k
+----
+1	3	true	0062	97	false	true	6100622D62
+3	1	false	(empty)	0	true	true	002D00
+6	3	true	6162	0	false	true	0061622D6162
+10	8	false	62006364006566	97	false	true	61620063640065662D006566
+11	9	false	30255F2A3F5B0078	53	NULL	NULL	3530255F2A3F5B0078
+
+query II
+EXPLAIN SELECT k, n, m, hex(r), a, p, e, hex(c) FROM s.v WHERE k IN (1, 3, 6, 10, 11) ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_length\("s"\) AS "n".*duckdb_substring\("s", 2\) AS "r".*duckdb_substring\("s", 1, duckdb_length\("u"\)\) = "u".*
+
+# a view keeps trim with characters that are not a constant, and a query on it is executed locally
+statement ok
+CREATE VIEW s.vt AS SELECT k, rtrim(s, u) AS t FROM s.t
+
+query I
+SELECT sql FROM sqlite_query(l, 'SELECT sql FROM sqlite_master WHERE name = ''vt''')
+----
+CREATE VIEW "vt" AS SELECT "k", rtrim("s", "u") AS "t" FROM "t"
+
+query II
+SELECT k, hex(t) FROM s.vt WHERE k IN (1, 3, 6, 10, 11) ORDER BY k
+----
+1	6100
+3	(empty)
+6	00
+10	6162006364
+11	NULL
+
+query II
+EXPLAIN SELECT k, hex(t) FROM s.vt ORDER BY k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# statements that write: the whole value is stored, and the filter keeps its rows
+statement ok
+INSERT INTO s.t SELECT k + 100, substr(s, 1, 3), left(u, 1) FROM s.t WHERE k IN (1, 10)
+
+query III
+SELECT k, hex(s), hex(u) FROM l.t WHERE k > 100 ORDER BY k
+----
+101	610062	62
+110	616200	00
+
+statement ok
+UPDATE s.t SET u = right(s, 2) WHERE length(s) = 3
+
+statement ok
+DELETE FROM s.t WHERE s NOT LIKE '%b'
+
+query III
+SELECT k, hex(s), hex(u) FROM l.t ORDER BY k
+----
+1	610062	0062
+5	6162	62
+6	006162	6162
+8	NULL	78
+101	610062	0062
