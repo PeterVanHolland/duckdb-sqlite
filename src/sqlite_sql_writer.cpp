@@ -516,43 +516,54 @@ optional_ptr<TableCatalogEntry> SQLiteSQLWriter::FindBindingTable(const Identifi
 	return nullptr;
 }
 
+optional_ptr<const ColumnDefinition> SQLiteSQLWriter::FindTableColumn(const ColumnRefExpression &column_ref) {
+	if (table_scopes.empty()) {
+		return nullptr;
+	}
+	auto &names = column_ref.ColumnNames();
+	vector<reference<const BaseTableRef>> tables;
+	bool only_base_tables = true;
+	for (auto &table_ref : table_scopes.back()) {
+		if (table_ref.get()) {
+			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
+		}
+	}
+	optional_ptr<TableCatalogEntry> found;
+	idx_t matches = 0;
+	for (auto &base : tables) {
+		auto table = LookupTable(base.get());
+		if (!table) {
+			only_base_tables = false;
+			continue;
+		}
+		auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
+		if (!base.get().column_name_alias.empty()) {
+			// the columns are renamed
+			only_base_tables = false;
+			continue;
+		}
+		if (names.size() == 1 && table->ColumnExists(names[0])) {
+			found = table.get();
+			matches++;
+		} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
+			return table->GetColumn(names[1]);
+		}
+	}
+	if (names.size() == 1 && only_base_tables && matches == 1) {
+		return found->GetColumn(names[0]);
+	}
+	return nullptr;
+}
+
 LogicalType SQLiteSQLWriter::InferType(const ParsedExpression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
 		return expr.Cast<ConstantExpression>().GetLiteral().ToValue().type();
 	}
-	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF && !table_scopes.empty()) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 		// fast path: a column of one of the base tables in scope
-		auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
-		vector<reference<const BaseTableRef>> tables;
-		bool only_base_tables = true;
-		for (auto &table_ref : table_scopes.back()) {
-			if (table_ref.get()) {
-				CollectScopeTables(*table_ref.get(), tables, only_base_tables);
-			}
-		}
-		optional_ptr<TableCatalogEntry> found;
-		idx_t matches = 0;
-		for (auto &base : tables) {
-			auto table = LookupTable(base.get());
-			if (!table) {
-				only_base_tables = false;
-				continue;
-			}
-			auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
-			if (!base.get().column_name_alias.empty()) {
-				// the columns are renamed
-				only_base_tables = false;
-				continue;
-			}
-			if (names.size() == 1 && table->ColumnExists(names[0])) {
-				found = table.get();
-				matches++;
-			} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
-				return table->GetColumn(names[1]).Type();
-			}
-		}
-		if (names.size() == 1 && only_base_tables && matches == 1) {
-			return found->GetColumn(names[0]).Type();
+		auto column = FindTableColumn(expr.Cast<ColumnRefExpression>());
+		if (column) {
+			return column->Type();
 		}
 	}
 	interval_t interval;
@@ -2072,6 +2083,11 @@ string SQLiteSQLWriter::WriteDivision(const ParsedExpression &left, const Parsed
 	}
 	auto x = WriteExpression(left);
 	auto y = WriteExpression(right);
+	return WriteDivision(x, y, right, integer_division, overflow_minimum);
+}
+
+string SQLiteSQLWriter::WriteDivision(string x, const string &y, const ParsedExpression &right, bool integer_division,
+                                      const string &overflow_minimum) {
 	if (!integer_division) {
 		x = "CAST(" + x + " AS DOUBLE)";
 	}
@@ -2118,6 +2134,105 @@ static bool SQLiteModuloOfMinimumOverflows(ClientContext &context) {
 	return overflows;
 }
 
+//! The number of columns up to which arithmetic of SQLite is checked for a NaN through its operands
+static constexpr idx_t MAX_NULL_CHECKED_COLUMNS = 8;
+
+//! Restores the floating point arithmetic that operands are collected for
+struct SQLiteFloatArithmeticScope {
+	SQLiteFloatArithmeticScope(optional_ptr<SQLiteFloatArithmetic> &current, SQLiteFloatArithmetic &arithmetic,
+	                           optional_ptr<const ParsedExpression> operand)
+	    : current(current), arithmetic(arithmetic), previous(current), previous_operand(arithmetic.operand) {
+		current = &arithmetic;
+		arithmetic.operand = operand;
+	}
+	~SQLiteFloatArithmeticScope() {
+		arithmetic.operand = previous_operand;
+		current = previous;
+	}
+
+	optional_ptr<SQLiteFloatArithmetic> &current;
+	SQLiteFloatArithmetic &arithmetic;
+	optional_ptr<SQLiteFloatArithmetic> previous;
+	optional_ptr<const ParsedExpression> previous_operand;
+};
+
+SQLiteFloatOperand SQLiteSQLWriter::WriteFloatOperand(SQLiteFloatArithmetic &arithmetic, const ParsedExpression &expr) {
+	SQLiteFloatOperand operand;
+	Value constant;
+	if (SQLiteCapabilities::TryGetConstantValue(expr, constant) && !constant.IsNull()) {
+		operand.sql = WriteExpression(expr);
+		arithmetic.program += 'x';
+		arithmetic.arguments.push_back(operand.sql);
+		auto double_value = constant.DefaultTryCastAs(LogicalType::DOUBLE);
+		if (double_value && !double_value->IsNull()) {
+			operand.can_be_infinite = !Value::IsFinite(DoubleValue::Get(*double_value));
+			operand.can_be_zero = DoubleValue::Get(*double_value) == 0;
+		}
+		return operand;
+	}
+	SQLiteFloatArithmeticScope scope(float_arithmetic, arithmetic, &expr);
+	operand.sql = WriteExpression(expr);
+	if (arithmetic.operand.get() != &expr) {
+		// floating point arithmetic, which has added its own operands
+		return operand;
+	}
+	arithmetic.program += 'x';
+	arithmetic.arguments.push_back(operand.sql);
+	operand.can_be_infinite = RequireType(expr).id() == LogicalTypeId::DOUBLE;
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+	    !FindTableColumn(expr.Cast<ColumnRefExpression>())) {
+		// SQLite replaces a column of a subquery with its expression
+		arithmetic.only_columns = false;
+	}
+	if (std::find(arithmetic.operands.begin(), arithmetic.operands.end(), operand.sql) == arithmetic.operands.end()) {
+		arithmetic.operands.push_back(operand.sql);
+	}
+	return operand;
+}
+
+string SQLiteSQLWriter::WriteFloatArithmetic(const FunctionExpression &func, const string &name,
+                                             const ParsedExpression &left, const ParsedExpression &right) {
+	if (name == "/" && !SQLiteHasDefaultDivisionSemantics(context)) {
+		throw SQLitePushdownNotSupported("non-default division semantics");
+	}
+	SQLiteFloatArithmetic outermost;
+	bool is_operand = float_arithmetic && float_arithmetic->operand.get() == &func;
+	auto &arithmetic = is_operand ? *float_arithmetic : outermost;
+	if (is_operand) {
+		// written as a part of the arithmetic it is an operand of: cleared, so that it is not added as an operand
+		arithmetic.operand = nullptr;
+	}
+	auto x = WriteFloatOperand(arithmetic, left);
+	auto y = WriteFloatOperand(arithmetic, right);
+	arithmetic.program += name;
+	// 0 * inf, and inf - inf, inf + -inf, inf / inf (a division by zero is not computed by SQLite)
+	arithmetic.can_be_nan |= name == "*" ? (x.can_be_infinite && y.can_be_zero) || (y.can_be_infinite && x.can_be_zero)
+	                                     : x.can_be_infinite && y.can_be_infinite;
+	auto result =
+	    name == "/" ? WriteDivision(x.sql, y.sql, right, false) : "(" + x.sql + " " + name + " " + y.sql + ")";
+	if (is_operand || !arithmetic.can_be_nan) {
+		return result;
+	}
+	if (arithmetic.only_columns && !arithmetic.operands.empty() &&
+	    arithmetic.operands.size() <= MAX_NULL_CHECKED_COLUMNS) {
+		// SQLite yields NULL for a NaN: the result is NULL although no operand is
+		string not_null;
+		for (auto &operand : arithmetic.operands) {
+			not_null += (not_null.empty() ? "" : " AND ") + operand + " IS NOT NULL";
+		}
+		return "coalesce(" + result + ", CASE WHEN " + not_null + " THEN duckdb_nan() END)";
+	}
+	// that check writes the operands again: one function computes the arithmetic of operands that are not columns
+	if (arithmetic.arguments.size() > SQLiteFunctions::MAX_ARITHMETIC_OPERANDS) {
+		throw SQLitePushdownNotSupported("arithmetic with too many operands");
+	}
+	result = "duckdb_float_arithmetic('" + arithmetic.program + "'";
+	for (auto &argument : arithmetic.arguments) {
+		result += ", " + argument;
+	}
+	return result + ")";
+}
+
 string SQLiteSQLWriter::WriteArithmetic(const FunctionExpression &func, const string &name,
                                         const vector<FunctionArgument> &children) {
 	auto &left_expr = children[0].GetExpression();
@@ -2156,7 +2271,10 @@ string SQLiteSQLWriter::WriteArithmetic(const FunctionExpression &func, const st
 		if (!SQLiteIsNumericOrDecimalType(left_type) || !SQLiteIsNumericOrDecimalType(right_type)) {
 			throw SQLitePushdownNotSupported("unsupported division");
 		}
-		return WriteDivision(left_expr, right_expr, false);
+		if (statement_mode) {
+			return WriteDivision(left_expr, right_expr, false);
+		}
+		return WriteFloatArithmetic(func, name, left_expr, right_expr);
 	}
 	if (name == "//" || name == "%") {
 		if (!SQLiteIsIntegerType(left_type) || !SQLiteIsIntegerType(right_type)) {
@@ -2257,9 +2375,12 @@ string SQLiteSQLWriter::WriteArithmetic(const FunctionExpression &func, const st
 			throw SQLitePushdownNotSupported("unsupported arithmetic for " + left_type.ToString() + " and " +
 			                                 right_type.ToString());
 		}
-		if (!SQLiteIsIntegerType(result_type) || statement_mode) {
+		if (statement_mode) {
 			// a view is evaluated by DuckDB
 			return binary(name);
+		}
+		if (!SQLiteIsIntegerType(result_type)) {
+			return WriteFloatArithmetic(func, name, left_expr, right_expr);
 		}
 		if (!SQLiteFunctions::HasRepresentation(result_type)) {
 			// SQLite computes a HUGEINT (e.g. a sum) in 64 bits

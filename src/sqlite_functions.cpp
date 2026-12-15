@@ -810,6 +810,66 @@ static void SQLiteCheckTypeFunction(sqlite3_context *context, int argc, sqlite3_
 	});
 }
 
+//! duckdb_nan() - the error of a NaN, for the arithmetic of SQLite, which yields NULL for a NaN
+static void SQLiteNaNFunction(sqlite3_context *context, int argc, sqlite3_value **argv) {
+	SQLiteRunFunction(context, [&]() { SQLiteSetDouble(context, std::numeric_limits<double>::quiet_NaN()); });
+}
+
+//! duckdb_float_arithmetic(program, x, ...) - DOUBLE arithmetic in postfix notation, 'x' is the next argument. NULL if
+//! an argument is NULL (the arithmetic of SQLite is also NULL for a NaN), otherwise a NaN raises its error
+static void SQLiteFloatArithmeticFunction(sqlite3_context *context, int argc, sqlite3_value **argv) {
+	static constexpr const char *MISMATCH = "duckdb_float_arithmetic: operands do not match the arithmetic";
+	if (argc < 1) {
+		sqlite3_result_error(context, MISMATCH, -1);
+		return;
+	}
+	if (SQLiteHasNull(argc, argv)) {
+		sqlite3_result_null(context);
+		return;
+	}
+	SQLiteRunFunction(context, [&]() {
+		double stack[SQLiteFunctions::MAX_ARITHMETIC_OPERANDS];
+		idx_t size = 0;
+		int argument = 1;
+		auto program = sqlite3_value_text(argv[0]);
+		auto program_size = sqlite3_value_bytes(argv[0]);
+		for (int i = 0; i < program_size; i++) {
+			if (program[i] == 'x') {
+				if (argument >= argc || size >= SQLiteFunctions::MAX_ARITHMETIC_OPERANDS) {
+					throw InvalidInputException(MISMATCH);
+				}
+				stack[size++] = SQLiteDoubleArgument(argv[argument++]);
+				continue;
+			}
+			if (size < 2) {
+				throw InvalidInputException(MISMATCH);
+			}
+			double y = stack[--size];
+			double &x = stack[size - 1];
+			switch (program[i]) {
+			case '+':
+				x += y;
+				break;
+			case '-':
+				x -= y;
+				break;
+			case '*':
+				x *= y;
+				break;
+			case '/':
+				x /= y;
+				break;
+			default:
+				throw InvalidInputException(MISMATCH);
+			}
+		}
+		if (size != 1 || argument != argc) {
+			throw InvalidInputException(MISMATCH);
+		}
+		SQLiteSetDouble(context, stack[0]);
+	});
+}
+
 //! duckdb_double(bits) - the double with the given bits (SQLite does not read every double literal exactly)
 static void SQLiteDoubleFunction(sqlite3_context *context, int argc, sqlite3_value **argv) {
 	int64_t bits = sqlite3_value_int64(argv[0]);
@@ -2109,6 +2169,8 @@ void SQLiteFunctions::Register(sqlite3 *db) {
 	    {"duckdb_atan2", 2, SQLiteAtan2Function},
 	    {"duckdb_divide", 2, SQLiteDivideFunction},
 	    {"duckdb_double", 1, SQLiteDoubleFunction},
+	    {"duckdb_nan", 0, SQLiteNaNFunction},
+	    {"duckdb_float_arithmetic", -1, SQLiteFloatArithmeticFunction},
 	    {"duckdb_check_type", 3, SQLiteCheckTypeFunction},
 	    {"duckdb_shift_left", 3, SQLiteShiftLeftFunction},
 	    {"duckdb_shift_right", 3, SQLiteShiftRightFunction},

@@ -776,7 +776,8 @@ bool SQLiteCapabilities::SupportsWindow(const WindowExpression &window) {
 			return false;
 		}
 	}
-	// frame offsets must be non-negative constants in SQLite
+	// frame offsets must be non-negative constants in SQLite - which adds an infinite offset of a RANGE frame to an
+	// infinite value, a NaN that it compares as NULL
 	for (auto offset : {window.StartExpr().get(), window.EndExpr().get()}) {
 		if (!offset) {
 			continue;
@@ -786,7 +787,7 @@ bool SQLiteCapabilities::SupportsWindow(const WindowExpression &window) {
 			return false;
 		}
 		auto double_value = value.DefaultTryCastAs(LogicalType::DOUBLE);
-		if (!double_value || DoubleValue::Get(*double_value) < 0) {
+		if (!double_value || DoubleValue::Get(*double_value) < 0 || !Value::IsFinite(DoubleValue::Get(*double_value))) {
 			return false;
 		}
 	}
