@@ -59,6 +59,7 @@ jobs:
           libssl-dev \
           ccache \
           cmake \
+          locales \
           ninja-build \
           python3
 
@@ -104,6 +105,16 @@ jobs:
         # Wrap unittest with the local HTTP server so the remote tests (require-env SQLITE_HTTP_TEST_URL)
         # run instead of skipping. The concurrency + s3 tests gate on other env vars and run in the steps below.
         python3 scripts/sqlite_http_test_server.py ./build/release/test/unittest 'test/*'
+
+    - name: Test remote pushdown (locales with another decimal separator)
+      env:
+        SQLITE_TPCH_GENERATED: 1
+      run: |
+        # unittest never calls setlocale; the script runs it in a process whose LC_NUMERIC has a decimal comma
+        # (de_DE) or a decimal separator of two bytes (ps_AF), and sets SQLITE_NUMERIC_LOCALE so the test that
+        # gates on it runs.
+        python3 scripts/numeric_locale.py ./build/release/test/unittest 'test/sql/remote_pushdown/*'
+        python3 scripts/numeric_locale.py --locale ps_AF ./build/release/test/unittest 'test/sql/remote_pushdown/*'
 
     - name: Test concurrency (rclone serve http)
       run: |
