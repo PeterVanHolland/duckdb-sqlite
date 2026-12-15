@@ -828,6 +828,15 @@ static void SQLiteDivideFunction(sqlite3_context *context, int argc, sqlite3_val
 	    context, [&]() { SQLiteSetDouble(context, SQLiteDoubleArgument(argv[0]) / SQLiteDoubleArgument(argv[1])); });
 }
 
+//! duckdb_dividend(x, y) returns x, with DuckDB's error when a value is divided by zero
+static void SQLiteDividendFunction(sqlite3_context *context, int argc, sqlite3_value **argv) {
+	if (!SQLiteHasNull(argc, argv) && sqlite3_value_double(argv[1]) == 0) {
+		sqlite3_result_error(context, "Division by zero", -1);
+		return;
+	}
+	sqlite3_result_value(context, argv[0]);
+}
+
 //! duckdb_log(base, x)
 static void SQLiteLogBaseFunction(sqlite3_context *context, int argc, sqlite3_value **argv) {
 	if (SQLiteHasNull(argc, argv)) {
@@ -2158,6 +2167,9 @@ void SQLiteFunctions::Register(sqlite3 *db) {
 	// not deterministic - so that SQLite does not evaluate it once for a constant argument
 	SQLiteUtils::Check(sqlite3_create_function_v2(db, "duckdb_error", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, nullptr,
 	                                              SQLiteErrorFunction, nullptr, nullptr, nullptr),
+	                   db);
+	SQLiteUtils::Check(sqlite3_create_function_v2(db, "duckdb_dividend", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY, nullptr,
+	                                              SQLiteDividendFunction, nullptr, nullptr, nullptr),
 	                   db);
 	struct AggregateFunctionDefinition {
 		const char *name;
