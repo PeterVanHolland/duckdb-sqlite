@@ -1,5 +1,6 @@
 #include "sqlite_functions.hpp"
 
+#include <cstring>
 #include <deque>
 
 #include "duckdb/common/crypto/md5.hpp"
@@ -782,31 +783,23 @@ static void SQLiteNegateFunction(sqlite3_context *context, int argc, sqlite3_val
 //! duckdb_check_type(value, type, column) - raises the error the table scan raises for a value whose storage class
 //! does not match the type of its column (BIGINT, DOUBLE or VARCHAR)
 static void SQLiteCheckTypeFunction(sqlite3_context *context, int argc, sqlite3_value **argv) {
-	SQLiteRunFunction(context, [&]() {
-		auto storage_type = sqlite3_value_type(argv[0]);
-		auto type = SQLiteTextArgument(argv[1]);
-		int expected_type;
-		bool matches;
-		if (type == "BIGINT") {
-			expected_type = SQLITE_INTEGER;
-			matches = storage_type == SQLITE_INTEGER;
-		} else if (type == "DOUBLE") {
-			expected_type = SQLITE_FLOAT;
-			matches = storage_type == SQLITE_FLOAT || storage_type == SQLITE_INTEGER;
-		} else {
-			expected_type = SQLITE_TEXT;
-			matches = storage_type == SQLITE_TEXT;
-		}
-		if (!matches && storage_type != SQLITE_NULL) {
-			auto text = sqlite3_value_text(argv[0]);
-			auto expected = type == "DOUBLE" ? string("expected float or integer")
-			                                 : "column was declared as " + SQLiteUtils::TypeToString(expected_type);
-			throw Exception(ExceptionType::MISMATCH_TYPE,
-			                "Invalid type in column \"" + SQLiteTextArgument(argv[2]) + "\": " + expected +
-			                    ", found \"" + string(text ? const_char_ptr_cast(text) : "") + "\" of type \"" +
-			                    SQLiteUtils::TypeToString(storage_type) + "\" instead.");
-		}
+	auto storage_type = sqlite3_value_type(argv[0]);
+	// a pushed down statement calls this for every value it reads, the strings are built for a mismatch only
+	auto type = const_char_ptr_cast(sqlite3_value_text(argv[1]));
+	bool is_double = type && strcmp(type, "DOUBLE") == 0;
+	auto expected_type = is_double ? SQLITE_FLOAT : type && strcmp(type, "BIGINT") == 0 ? SQLITE_INTEGER : SQLITE_TEXT;
+	if (storage_type == expected_type || storage_type == SQLITE_NULL || (is_double && storage_type == SQLITE_INTEGER)) {
 		sqlite3_result_int(context, 1);
+		return;
+	}
+	SQLiteRunFunction(context, [&]() {
+		auto text = sqlite3_value_text(argv[0]);
+		auto expected = is_double ? string("expected float or integer")
+		                          : "column was declared as " + SQLiteUtils::TypeToString(expected_type);
+		throw Exception(ExceptionType::MISMATCH_TYPE,
+		                "Invalid type in column \"" + SQLiteTextArgument(argv[2]) + "\": " + expected + ", found \"" +
+		                    string(text ? const_char_ptr_cast(text) : "") + "\" of type \"" +
+		                    SQLiteUtils::TypeToString(storage_type) + "\" instead.");
 	});
 }
 
@@ -2085,7 +2078,13 @@ static void SQLiteQuantileFinal(sqlite3_context *context) {
 //===--------------------------------------------------------------------===//
 // Registration
 //===--------------------------------------------------------------------===//
+//! The constant propagation among the optimizations that the bundled SQLite can turn off (SQLITE_PropagateConst)
+static constexpr sqlite3_uint64 SQLITE_PROPAGATE_CONSTANTS = sqlite3_uint64(1) << 15;
+
 void SQLiteFunctions::Register(sqlite3 *db) {
+	// SQLite replaces a column that a condition compares with a constant for equality by that constant in its other
+	// conditions. duckdb_check_type would then check the constant in place of the value that the table holds
+	sqlite3_test_control(SQLITE_TESTCTRL_OPTIMIZATIONS, db, SQLITE_PROPAGATE_CONSTANTS);
 	struct ScalarFunctionDefinition {
 		const char *name;
 		int argc;

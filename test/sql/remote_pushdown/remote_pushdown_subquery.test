@@ -208,7 +208,7 @@ physical_plan	<!REGEX>:(?s).*Sqlite Query.*
 query II
 EXPLAIN SELECT i FROM s.a WHERE EXISTS (SELECT 1 FROM s.b WHERE b.i = a.i)
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*EXISTS \(SELECT 1 AS "1" FROM "b" WHERE \("b"."i" = "a"."i"\)\).*
+physical_plan	<REGEX>:(?s).*Sqlite Query.*EXISTS \(SELECT 1 AS "1" FROM \(SELECT \* FROM "b" WHERE duckdb_check_type\("i", 'BIGINT', 'i'\)\) AS "b" WHERE \("b"."i" = "a"."i"\)\).*
 
 query I
 SELECT i FROM s.a WHERE EXISTS (SELECT 1 FROM s.noindex WHERE noindex.i = a.i) ORDER BY i
@@ -225,4 +225,4 @@ physical_plan	<!REGEX>:(?s).*Sqlite Query.*
 query II
 EXPLAIN SELECT i FROM s.a WHERE i IN (SELECT i FROM s.noindex)
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*IN \(SELECT "i" FROM "noindex"\).*
+physical_plan	<REGEX>:(?s).*Sqlite Query.*IN \(SELECT "i" FROM \(SELECT \* FROM "noindex" WHERE duckdb_check_type\("i", 'BIGINT', 'i'\)\) AS "noindex"\)\).*

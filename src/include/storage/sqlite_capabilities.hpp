@@ -18,6 +18,7 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/parser/tableref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
 
 namespace duckdb {
 
@@ -50,11 +51,16 @@ public:
 	static bool IsIntegerLiteral(const ParsedExpression &expr);
 	//! Whether a (supported) function is an aggregate function
 	static bool IsAggregateFunction(const string &name);
+	//! Whether SQLite merges a subquery that is the right operand of the join into its query (the SELECT of the join,
+	//! if any). It joins the rows of a subquery that it does not merge without the indexes of the table that is read
+	static bool FlattensRightOperand(const JoinRef &join, optional_ptr<const QueryNode> node);
 
 	//! Whether an expression / query can be serialized without depending on the types it operates on, and without
 	//! using the functions of the extension - statements that are pushed down cannot be executed locally instead
-	bool SupportsStatementExpression(ParsedExpression &expr);
-	bool SupportsStatementQuery(QueryNode &node);
+	//! With dispatch the query decides whether its statement is pushed down as a whole, which a query that the writer
+	//! leaves to DuckDB when it checks the values of its tables is not. Without it the query is the one of a view
+	bool SupportsStatementExpression(ParsedExpression &expr, bool dispatch = true);
+	bool SupportsStatementQuery(QueryNode &node, bool dispatch = true);
 
 private:
 	bool SupportsFunction(const FunctionExpression &func);
