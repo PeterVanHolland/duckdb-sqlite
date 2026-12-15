@@ -159,6 +159,8 @@ private:
 	SQLiteTableEntry &GetTargetTable(const TableRef &ref);
 	//! Whether a FROM clause item provides a column with the given name
 	bool ProvidesColumn(const TableRef &ref, const Identifier &name);
+	//! The column a reference refers to, if it is a column of one of the base tables in scope
+	optional_ptr<const ColumnDefinition> FindTableColumn(const ColumnRefExpression &column_ref);
 	//! The target table column a reference refers to, if it is a reference to a column of the target of a DML
 	//! statement
 	optional_ptr<const ColumnDefinition> ResolveTargetColumn(const ColumnRefExpression &column_ref);
@@ -212,6 +214,9 @@ private:
 	string WriteDivision(const ParsedExpression &left, const ParsedExpression &right, bool integer_division,
 	                     const string &overflow_minimum = string());
 	string WriteLike(const string &name, const vector<FunctionArgument> &children);
+	//! The match of a string with a GLOB pattern without character classes - empty if SQLite cannot compute it for a
+	//! string with a NUL byte, prefix is then a GLOB for the characters before the first wildcard
+	string WriteGlob(const string &str, const string &pattern, string &prefix);
 	string WriteWindow(const WindowExpression &window);
 	string WriteOperator(const OperatorExpression &op);
 	string WriteCase(const CaseExpression &case_expr);
