@@ -1,0 +1,197 @@
+# name: test/sql/scanner/text_not_utf8.test
+# description: SQLite does not check that a text is valid UTF-8 - the scanner raises an error for one that is not, instead of returning it as a VARCHAR
+# group: [scanner]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/text_not_utf8.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.t (k INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO s.t VALUES (1, 'ok'), (3, 'é' || chr(0) || 'z')
+
+# the bytes FF 61 as a text
+statement ok
+CALL sqlite_query('s', 'INSERT INTO t VALUES (2, CAST(x''ff61'' AS TEXT))')
+
+statement error
+SELECT k, v FROM s.t ORDER BY k
+----
+Invalid unicode in column "v": the text "\xFFa" is not valid UTF-8
+
+statement error
+SELECT k, upper(v) FROM s.t ORDER BY k
+----
+* Use sqlite_query with column_types to read the column as BLOB
+
+# the error does not invalidate the database
+query I
+SELECT 42
+----
+42
+
+# a row that SQLite filters out and a column that is not read do not raise it
+query II
+SELECT k, hex(v) FROM s.t WHERE k = 1 OR k = 3 ORDER BY k
+----
+1	6F6B
+3	C3A9007A
+
+query I
+SELECT sum(k) FROM s.t
+----
+6
+
+# also through sqlite_scan, a view and sqlite_query
+statement error
+SELECT * FROM sqlite_scan('{TEST_DIR}/text_not_utf8.db', 't')
+----
+Invalid unicode in column "v": the text "\xFFa" is not valid UTF-8
+
+statement ok
+CREATE VIEW s.tv AS SELECT k, v AS w FROM s.t
+
+statement error
+SELECT * FROM s.tv
+----
+Invalid unicode in column "v": the text "\xFFa" is not valid UTF-8
+
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT v FROM t WHERE k = 2')
+----
+Invalid unicode in column "v": the text "\xFFa" is not valid UTF-8
+
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT v || v AS w FROM t WHERE k = 2', column_types := ['VARCHAR'])
+----
+Invalid unicode in column "w": the text "\xFFa\xFFa" is not valid UTF-8
+
+# the bytes can be read as a BLOB
+query I
+SELECT hex(c0) FROM sqlite_query('s', 'SELECT v FROM t WHERE k = 2', column_types := ['BLOB'])
+----
+FF61
+
+# a sequence that ends early, an overlong form, a surrogate, a code point above U+10FFFF and a byte behind a NUL byte,
+# each read by a query of SQLite that returns only that row
+statement ok
+CREATE TABLE s.e (k INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO e VALUES (1, CAST(x''61c3'' AS TEXT)), (2, CAST(x''c0af'' AS TEXT)), (3, CAST(x''eda080'' AS TEXT)), (4, CAST(x''f4908080'' AS TEXT)), (5, CAST(x''6100ff'' AS TEXT)), (6, CAST(x''ff'' || zeroblob(100) AS TEXT))')
+
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT v FROM e WHERE k = 1')
+----
+the text "a\xC3" is not valid UTF-8
+
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT v FROM e WHERE k = 2')
+----
+the text "\xC0\xAF" is not valid UTF-8
+
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT v FROM e WHERE k = 3')
+----
+the text "\xED\xA0\x80" is not valid UTF-8
+
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT v FROM e WHERE k = 4')
+----
+the text "\xF4\x90\x80\x80" is not valid UTF-8
+
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT v FROM e WHERE k = 5')
+----
+the text "a\x00\xFF" is not valid UTF-8
+
+# the message shows the start of a long text
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT v FROM e WHERE k = 6')
+----
+<REGEX>:.*the text "\\xFF(\\x00){63}" \(the first 64 of 101 bytes\) is not valid UTF-8.*
+
+# a column name with a character of several bytes is shown as it is
+statement ok
+CREATE TABLE s.u ("né" VARCHAR)
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO u VALUES (CAST(x''ff61'' AS TEXT))')
+
+statement error
+SELECT * FROM s.u
+----
+Invalid unicode in column "né": the text "\xFFa" is not valid UTF-8
+
+# with sqlite_all_varchar every value is read as a VARCHAR, also a BLOB
+statement ok
+CREATE TABLE s.b (k INTEGER PRIMARY KEY, x BLOB)
+
+statement ok
+INSERT INTO s.b VALUES (1, 'ok'::BLOB), (2, '\xFFa'::BLOB)
+
+statement ok
+CREATE TABLE s.c AS SELECT 1 AS k, '\xC3\xA9'::BLOB AS x UNION ALL SELECT 2, ''::BLOB
+
+statement ok
+SET sqlite_all_varchar = true
+
+statement ok
+ATTACH '{TEST_DIR}/text_not_utf8.db' AS a (TYPE SQLITE)
+
+query III
+SELECT k, x, typeof(x) FROM a.c ORDER BY k
+----
+1	é	VARCHAR
+2	(empty)	VARCHAR
+
+statement error
+SELECT k, x FROM a.b ORDER BY k
+----
+Invalid unicode in column "x": the text "\xFFa" is not valid UTF-8
+
+statement ok
+SET sqlite_all_varchar = false
+
+# the result of a statement that SQLite executes as a whole
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/text_not_utf8.db' AS p (TYPE SQLITE)
+
+statement error
+SELECT k, v FROM p.t ORDER BY k
+----
+Invalid unicode in column "v": the text "\xFFa" is not valid UTF-8
+
+statement error
+SELECT max(v) FROM p.t
+----
+Invalid unicode in column "max(v)": the text "\xFFa" is not valid UTF-8
+
+query I
+SELECT hex(v) FROM p.t WHERE k = 2 ORDER BY k
+----
+FF61
+
+# a column name that is not valid UTF-8, written into the schema table, is escaped in the message
+statement ok
+CREATE TABLE s.n (nn VARCHAR)
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO n VALUES (CAST(x''ff61'' AS TEXT))')
+
+statement ok
+CALL sqlite_query('s', 'UPDATE sqlite_master SET sql = replace(sql, ''nn'', CAST(x''6eff'' AS TEXT)) WHERE name = ''n''', preliminary_queries := ['PRAGMA writable_schema = ON'])
+
+statement ok
+ATTACH '{TEST_DIR}/text_not_utf8.db' AS w (TYPE SQLITE, READ_ONLY)
+
+statement error
+SELECT * FROM sqlite_query('w', 'SELECT * FROM n', column_types := ['VARCHAR'])
+----
+Invalid unicode in column "n\xFF": the text "\xFFa" is not valid UTF-8
