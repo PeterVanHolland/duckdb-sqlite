@@ -2049,6 +2049,13 @@ static string SQLiteSignedMinimum(const LogicalType &type) {
 	}
 }
 
+//! Whether an integer division or a modulo by zero raises an error in DuckDB (the default)
+static bool SQLiteErrorsOnDivisionByZero(ClientContext &context) {
+	Value error_on_division_by_zero;
+	return !context.TryGetCurrentSetting("error_on_division_by_zero", error_on_division_by_zero) ||
+	       error_on_division_by_zero.IsNull() || BooleanValue::Get(error_on_division_by_zero);
+}
+
 //! Whether DuckDB's division semantics are the default ones (a DOUBLE division that yields inf for a zero divisor,
 //! an error for a zero divisor of an integer division)
 static bool SQLiteHasDefaultDivisionSemantics(ClientContext &context) {
@@ -2057,12 +2064,19 @@ static bool SQLiteHasDefaultDivisionSemantics(ClientContext &context) {
 	    !ieee_floating_point_ops.IsNull() && !BooleanValue::Get(ieee_floating_point_ops)) {
 		return false;
 	}
-	Value error_on_division_by_zero;
-	if (context.TryGetCurrentSetting("error_on_division_by_zero", error_on_division_by_zero) &&
-	    !error_on_division_by_zero.IsNull() && !BooleanValue::Get(error_on_division_by_zero)) {
-		return false;
+	return SQLiteErrorsOnDivisionByZero(context);
+}
+
+//! An integer division or a modulo with DuckDB's errors for a zero divisor and for an overflow of the minimum
+static string SQLiteCheckedDivision(const string &x, const string &y, const string &op, const string &minimum,
+                                    const string &overflow_error) {
+	// a NULL dividend must not raise the division by zero
+	string division = "duckdb_dividend(" + x + ", " + y + ")" + op + y;
+	if (minimum.empty()) {
+		return "(" + division + ")";
 	}
-	return true;
+	return "(CASE WHEN " + y + " = -1 AND " + x + " = (" + minimum + ") THEN duckdb_error('" + overflow_error +
+	       "') ELSE " + division + " END)";
 }
 
 string SQLiteSQLWriter::WriteDivision(const ParsedExpression &left, const ParsedExpression &right,
@@ -2087,14 +2101,9 @@ string SQLiteSQLWriter::WriteDivision(const ParsedExpression &left, const Parsed
 	}
 	RequireExtensionFunctions("a division");
 	if (integer_division) {
-		// SQLite yields NULL, DuckDB raises an error
-		string result = "(CASE WHEN " + y + " = 0 THEN duckdb_error('Division by zero')";
-		if (!overflow_minimum.empty()) {
-			// SQLite yields a floating point number for the minimum of BIGINT, a value out of range for smaller types
-			result += " WHEN " + y + " = -1 AND " + x + " = (" + overflow_minimum +
-			          ") THEN duckdb_error('Overflow in division of " + overflow_minimum + " / -1')";
-		}
-		return result + " ELSE " + x + op + y + " END)";
+		// SQLite yields a floating point number for the minimum of BIGINT, a value out of range for smaller types
+		return SQLiteCheckedDivision(x, y, op, overflow_minimum,
+		                             "Overflow in division of " + overflow_minimum + " / -1");
 	}
 	// SQLite yields NULL, DuckDB yields inf / -inf (depending on the sign of the zero) - or NaN, which SQLite cannot
 	// represent
@@ -2181,15 +2190,13 @@ string SQLiteSQLWriter::WriteArithmetic(const FunctionExpression &func, const st
 		    value.GetValue<int64_t>() != 0 && (value.GetValue<int64_t>() != -1 || minimum.empty())) {
 			return binary("%");
 		}
+		if (!SQLiteErrorsOnDivisionByZero(context)) {
+			throw SQLitePushdownNotSupported("non-default division semantics");
+		}
 		RequireExtensionFunctions("a modulo");
 		auto x = WriteExpression(left_expr);
 		auto y = WriteExpression(right_expr);
-		string result = "(CASE WHEN " + y + " = 0 THEN duckdb_error('Division by zero')";
-		if (!minimum.empty()) {
-			result +=
-			    " WHEN " + y + " = -1 AND " + x + " = (" + minimum + ") THEN duckdb_error('Overflow in division')";
-		}
-		return result + " ELSE " + x + " % " + y + " END)";
+		return SQLiteCheckedDivision(x, y, " % ", minimum, "Overflow in division");
 	}
 	if (name == "||") {
 		// DuckDB converts non-string operands to strings - and concatenates blobs and lists
