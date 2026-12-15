@@ -194,7 +194,7 @@ physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT CAST\("k" AS TEXT\) AS "k" FROM
 query II
 EXPLAIN SELECT i FROM s.a UNION ALL (SELECT i FROM s.b INTERSECT SELECT i FROM s.c)
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT "i" FROM "a" UNION ALL SELECT \* FROM \(SELECT "i" FROM "b" INTERSECT SELECT "i" FROM "c"\).*
+physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT "i" FROM \(SELECT \* FROM "a" WHERE duckdb_check_type\("i", 'BIGINT', 'i'\)\) AS "a" UNION ALL SELECT \* FROM \(SELECT "i" FROM \(SELECT \* FROM "b" WHERE duckdb_check_type\("i", 'BIGINT', 'i'\)\) AS "b" INTERSECT SELECT "i" FROM \(SELECT \* FROM "c" WHERE duckdb_check_type\("i", 'BIGINT', 'i'\)\) AS "c"\).*
 
 # EXCEPT ALL, INTERSECT ALL and UNION BY NAME are not supported by SQLite
 query II

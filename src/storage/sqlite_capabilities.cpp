@@ -1376,7 +1376,7 @@ bool SQLiteCapabilities::SupportsPushdown(const QueryNode &node) {
 //! Statements cannot be executed locally instead when they turn out not to be translatable - a CREATE TABLE AS is only
 //! pushed down if its query only uses constructs that are translated whatever types they operate on (otherwise only
 //! the query is pushed down, and DuckDB inserts its result)
-bool SQLiteCapabilities::SupportsStatementExpression(ParsedExpression &expr) {
+bool SQLiteCapabilities::SupportsStatementExpression(ParsedExpression &expr, bool dispatch) {
 	if (!SupportsPushdown(expr)) {
 		return false;
 	}
@@ -1390,6 +1390,12 @@ bool SQLiteCapabilities::SupportsStatementExpression(ParsedExpression &expr) {
 		break;
 	}
 	case ExpressionClass::COLUMN_REF:
+		if (dispatch &&
+		    StringUtil::CIEquals(expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), "rowid")) {
+			// a star hides the row id of a table that is read through a subquery, which checks its values
+			return false;
+		}
+		break;
 	case ExpressionClass::STAR:
 	case ExpressionClass::COMPARISON:
 	case ExpressionClass::CONJUNCTION:
@@ -1421,7 +1427,7 @@ bool SQLiteCapabilities::SupportsStatementExpression(ParsedExpression &expr) {
 		    subquery.GetSubqueryType() != SubqueryType::NOT_EXISTS) {
 			return false;
 		}
-		if (!SupportsStatementQuery(*subquery.SubqueryMutable()->node)) {
+		if (!SupportsStatementQuery(*subquery.SubqueryMutable()->node, dispatch)) {
 			return false;
 		}
 		break;
@@ -1431,14 +1437,42 @@ bool SQLiteCapabilities::SupportsStatementExpression(ParsedExpression &expr) {
 	}
 	bool result = true;
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
-		if (result && !SupportsStatementExpression(child)) {
+		if (result && !SupportsStatementExpression(child, dispatch)) {
 			result = false;
 		}
 	});
 	return result;
 }
 
-bool SQLiteCapabilities::SupportsStatementQuery(QueryNode &node) {
+bool SQLiteCapabilities::FlattensRightOperand(const JoinRef &join, optional_ptr<const QueryNode> node) {
+	if (join.type == JoinType::RIGHT || join.type == JoinType::OUTER) {
+		return false;
+	}
+	if (join.type != JoinType::LEFT || !node) {
+		return true;
+	}
+	// not in a LEFT JOIN of a SELECT DISTINCT
+	for (auto &modifier : node->modifiers) {
+		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Whether a join of the FROM clause of the query has a table as right operand where SQLite does not flatten
+static bool SQLiteJoinsUnflattenedTable(const TableRef &ref, const QueryNode &node) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return false;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	if (join.right->type == TableReferenceType::BASE_TABLE && !SQLiteCapabilities::FlattensRightOperand(join, &node)) {
+		return true;
+	}
+	return SQLiteJoinsUnflattenedTable(*join.left, node) || SQLiteJoinsUnflattenedTable(*join.right, node);
+}
+
+bool SQLiteCapabilities::SupportsStatementQuery(QueryNode &node, bool dispatch) {
 	if (!SupportsPushdown(node)) {
 		return false;
 	}
@@ -1446,7 +1480,7 @@ bool SQLiteCapabilities::SupportsStatementQuery(QueryNode &node) {
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    node,
 	    [&](unique_ptr<ParsedExpression> &child) {
-		    if (result && !SupportsStatementExpression(*child)) {
+		    if (result && !SupportsStatementExpression(*child, dispatch)) {
 			    result = false;
 		    }
 	    },
@@ -1457,7 +1491,7 @@ bool SQLiteCapabilities::SupportsStatementQuery(QueryNode &node) {
 		    if (!SupportsPushdown(ref) || !ref.column_name_alias.empty()) {
 			    result = false;
 		    } else if (ref.type == TableReferenceType::SUBQUERY &&
-		               !SupportsStatementQuery(*ref.Cast<SubqueryRef>().subquery->node)) {
+		               !SupportsStatementQuery(*ref.Cast<SubqueryRef>().subquery->node, dispatch)) {
 			    result = false;
 		    } else if (ref.type == TableReferenceType::JOIN &&
 		               ref.Cast<JoinRef>().right->type == TableReferenceType::SUBQUERY) {
@@ -1468,8 +1502,13 @@ bool SQLiteCapabilities::SupportsStatementQuery(QueryNode &node) {
 	if (!result) {
 		return false;
 	}
+	if (dispatch && node.type == QueryNodeType::SELECT_NODE && node.Cast<SelectNode>().from_table &&
+	    SQLiteJoinsUnflattenedTable(*node.Cast<SelectNode>().from_table, node)) {
+		// a table whose values are checked is not pushed down there
+		return false;
+	}
 	for (auto &cte : node.cte_map.map) {
-		if (cte.second->query_node && !SupportsStatementQuery(*cte.second->query_node)) {
+		if (cte.second->query_node && !SupportsStatementQuery(*cte.second->query_node, dispatch)) {
 			return false;
 		}
 	}
@@ -1478,7 +1517,7 @@ bool SQLiteCapabilities::SupportsStatementQuery(QueryNode &node) {
 		break;
 	case QueryNodeType::SET_OPERATION_NODE:
 		for (auto &child : node.Cast<SetOperationNode>().children) {
-			if (!SupportsStatementQuery(*child)) {
+			if (!SupportsStatementQuery(*child, dispatch)) {
 				return false;
 			}
 		}
