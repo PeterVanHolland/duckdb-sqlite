@@ -798,13 +798,11 @@ static void SQLiteCheckTypeFunction(sqlite3_context *context, int argc, sqlite3_
 			matches = storage_type == SQLITE_TEXT;
 		}
 		if (!matches && storage_type != SQLITE_NULL) {
-			auto text = sqlite3_value_text(argv[0]);
 			auto expected = type == "DOUBLE" ? string("expected float or integer")
 			                                 : "column was declared as " + SQLiteUtils::TypeToString(expected_type);
-			throw Exception(ExceptionType::MISMATCH_TYPE,
-			                "Invalid type in column \"" + SQLiteTextArgument(argv[2]) + "\": " + expected +
-			                    ", found \"" + string(text ? const_char_ptr_cast(text) : "") + "\" of type \"" +
-			                    SQLiteUtils::TypeToString(storage_type) + "\" instead.");
+			auto message = SQLiteUtils::TypeMismatchMessage(SQLiteTextArgument(argv[2]), expected,
+			                                                SQLiteTextArgument(argv[0]), storage_type);
+			throw Exception(ExceptionType::MISMATCH_TYPE, message);
 		}
 		sqlite3_result_int(context, 1);
 	});

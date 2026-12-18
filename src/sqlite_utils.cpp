@@ -2,6 +2,7 @@
 
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/time.hpp"
@@ -13,8 +14,17 @@ namespace duckdb {
 
 void SQLiteUtils::Check(int rc, sqlite3 *db) {
 	if (rc != SQLITE_OK) {
-		throw std::runtime_error(string(sqlite3_errmsg(db)));
+		ThrowError(db);
 	}
+}
+
+void SQLiteUtils::ThrowError(sqlite3 *db) {
+	string message = sqlite3_errmsg(db);
+	if (Value::StringIsValid(message)) {
+		throw std::runtime_error(message);
+	}
+	// DuckDB reads the text of a std::runtime_error as JSON if it starts with a brace
+	throw Exception(ExceptionType::INVALID, EscapeInvalidBytes(message));
 }
 
 string SQLiteUtils::TypeToString(int sqlite_type) {
@@ -263,6 +273,33 @@ static string SQLiteValueText(const SQLiteValue &value) {
 	default:
 		return string(value.data ? value.data : "", value.size);
 	}
+}
+
+string SQLiteUtils::EscapeInvalidBytes(const string &text) {
+	if (Value::StringIsValid(text)) {
+		return text;
+	}
+	string result;
+	for (idx_t pos = 0; pos < text.size();) {
+		idx_t size = 1;
+		while (size <= 4 && !Value::StringIsValid(text.substr(pos, size))) {
+			size++;
+		}
+		if (size > 4) {
+			result += Blob::ToString(string_t(text.c_str() + pos, 1));
+			size = 1;
+		} else {
+			result.append(text, pos, size);
+		}
+		pos += size;
+	}
+	return result;
+}
+
+string SQLiteUtils::TypeMismatchMessage(const string &column_name, const string &expected, const string &value,
+                                        int sqlite_type) {
+	return "Invalid type in column \"" + column_name + "\": " + expected + ", found \"" + value + "\" of type \"" +
+	       TypeToString(sqlite_type) + "\" instead.";
 }
 
 dtime_t SQLiteUtils::ToTime(const SQLiteValue &value) {
