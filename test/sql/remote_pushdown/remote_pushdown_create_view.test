@@ -1,0 +1,103 @@
+# name: test/sql/remote_pushdown/remote_pushdown_create_view.test
+# description: A view whose query cannot be pushed down is stored like a regular CREATE VIEW stores it
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/rp_create_view_l.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/rp_create_view_s.db' AS s (TYPE SQLITE)
+
+foreach db l s
+
+statement ok
+CREATE TABLE {db}.a (i INTEGER, v VARCHAR)
+
+statement ok
+INSERT INTO {db}.a VALUES (1, 'x'), (2, 'y'), (3, 'x')
+
+# SQLite has no comparison with ANY or ALL of a subquery
+statement error
+CREATE VIEW {db}.w_any AS SELECT i FROM {db}.a WHERE i < ANY (SELECT i FROM {db}.a WHERE i > 1)
+----
+syntax error
+
+statement error
+CREATE VIEW {db}.w_all AS SELECT i FROM {db}.a WHERE i > ALL (SELECT i FROM {db}.a WHERE i > 1)
+----
+syntax error
+
+statement error
+CREATE VIEW {db}.w_replace AS SELECT * REPLACE (i + 10 AS i) FROM {db}.a
+----
+syntax error
+
+statement error
+CREATE VIEW {db}.w_except AS SELECT v FROM {db}.a EXCEPT ALL SELECT v FROM {db}.a WHERE i = 1
+----
+syntax error
+
+# the set operation of a CTE inside a subquery
+statement error
+CREATE VIEW {db}.w_nested AS
+SELECT v FROM (WITH c AS (SELECT v FROM {db}.a EXCEPT ALL SELECT v FROM {db}.a WHERE i = 1) SELECT v FROM c) q
+----
+syntax error
+
+query I
+SELECT count(*) FROM sqlite_query('{db}', 'SELECT name FROM sqlite_master WHERE type = ''view''')
+----
+0
+
+# a view that cannot be replaced stays
+statement ok
+CREATE VIEW {db}.w_kept AS SELECT i FROM {db}.a WHERE i > 1
+
+statement error
+CREATE OR REPLACE VIEW {db}.w_kept AS SELECT i FROM {db}.a WHERE i < ANY (SELECT i FROM {db}.a WHERE i > 1)
+----
+syntax error
+
+query I
+SELECT i FROM {db}.w_kept ORDER BY i
+----
+2
+3
+
+# SQLite stores this query as it is written and DuckDB reads it back
+statement ok
+CREATE VIEW {db}.w_agg AS SELECT string_agg(DISTINCT v, '|' ORDER BY v) AS s FROM {db}.a
+
+query I
+SELECT s FROM {db}.w_agg
+----
+x|y
+
+endloop
+
+# a query that can be pushed down is translated
+statement ok
+CREATE VIEW s.w_translated AS
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3)
+SELECT i FROM s.a WHERE i < 2 UNION ALL SELECT n + 10 FROM r
+
+query I
+SELECT sql LIKE 'CREATE VIEW "w_translated" AS WITH RECURSIVE "r"%' FROM
+sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name = ''w_translated''')
+----
+true
+
+query I
+SELECT i FROM s.w_translated ORDER BY i
+----
+1
+11
+12
+13
