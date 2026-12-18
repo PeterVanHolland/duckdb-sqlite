@@ -237,7 +237,8 @@ The translation takes the differences between DuckDB and SQLite into account, fo
 
 * Views of the database are read with their query, like DuckDB reads them.
 * Columns are read the way the table scan reads them: `DATE` / `TIMESTAMP` columns can contain ISO strings and unix timestamps, untyped columns are read as `BLOB`, columns with a collation (e.g. `COLLATE NOCASE`) are compared byte-wise like DuckDB compares strings, and with `sqlite_all_varchar` all columns are read as `VARCHAR`.
-* SQLite's `LIKE` is case insensitive - `LIKE` with a constant pattern is translated to `GLOB`.
+* SQLite's `LIKE` is case insensitive - `LIKE` with a constant pattern is translated to `GLOB`, to a comparison of the string or its last bytes, to `instr` or to the `duckdb_like` function.
+* SQLite's string functions (e.g. `length`, `substr`, `GLOB`) end strings at a NUL character - they are translated to functions and comparisons that use the whole string.
 * `a / b` is a floating point division, `NULLS LAST` is the default order, a scalar subquery that returns more than one row raises an error, ...
 
 Where SQLite has no built-in function with the semantics of the DuckDB function, the query uses `duckdb_*` functions that the extension registers on the SQLite connections of databases attached with remote pushdown (e.g. for casts, Unicode `lower` / `upper`, `ILIKE`, regular expressions, date parts, `date_trunc`, `date_diff`, interval arithmetic, `round`, math functions, `stddev`, `median`, `arg_max`). These functions can only be used by top-level SQL (not by the views or triggers stored in a database file), and they are not available to other SQLite clients - views (`CREATE VIEW`) are only stored with translated SQL when it does not use them, and when DuckDB reads the translated SQL back to the same result types. Otherwise a view is stored like without remote pushdown.
@@ -253,7 +254,7 @@ Known differences to executing the query in DuckDB:
 * Floating point results of statistical aggregates (e.g. `stddev`, `avg`) can differ in the last digits.
 * Dates and timestamps with years before 1 or after 9999 cannot be represented and raise an error.
 * Values whose storage class does not match the type of their column (e.g. the real `1.5` in an `INTEGER` column) are not rejected like the table scan rejects them.
-* SQLite's string functions (e.g. `length`, `substr`) end strings at a NUL character.
+* Queries that use `trim` or `replace` with a second argument that is not a constant are not pushed down, they are executed in DuckDB.
 * Duplicate result column names are made unique (e.g. `i` and `i_1`), like for the result of a subquery.
 * Pushed down queries require a database that uses the UTF-8 encoding.
 * Queries that use a `TIME` column are not pushed down, they are executed in DuckDB.
