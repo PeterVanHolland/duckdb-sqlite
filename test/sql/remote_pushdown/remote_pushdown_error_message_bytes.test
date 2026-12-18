@@ -1,0 +1,66 @@
+# name: test/sql/remote_pushdown/remote_pushdown_error_message_bytes.test
+# description: An error of a pushed statement shows a value that is not valid UTF-8 with its bytes escaped
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+SET GLOBAL sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/rp_error_message_bytes.db' AS s (TYPE SQLITE)
+
+statement ok
+CALL sqlite_query('s', 'CREATE TABLE b (k INTEGER PRIMARY KEY, i INTEGER, d DATE, ts TIMESTAMP)')
+
+# the bytes FF 61 as a text, with a zero byte in front in the INTEGER column
+statement ok
+CALL sqlite_query('s',
+'INSERT INTO b SELECT 1, CAST(x''00ff61'' AS TEXT), x, x FROM (SELECT CAST(x''ff61'' AS TEXT) AS x)')
+
+# the type check of a statement that SQLite executes, DuckDB writes the zero byte as \0
+statement error
+DELETE FROM s.b WHERE i IS NOT NULL
+----
+Mismatch Type Error: Invalid type in column "i": column was declared as integer, found "\0\xFFa" of type "text"
+
+# and its column name
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT duckdb_check_type(''x'', ''BIGINT'', CAST(x''ff7a'' AS TEXT))')
+----
+Invalid type in column "\xFFz": column was declared as integer, found "x" of type "text" instead.
+
+# the timestamp argument of a function of the pushdown
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT duckdb_date_part(''year'', CAST(x''ff61'' AS TEXT))')
+----
+invalid timestamp field format: "\xFFa", expected format is
+
+# conversions inside SQLite
+query II
+EXPLAIN SELECT count(*) FROM s.b WHERE year(d) IS NOT NULL
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_date_part\('year', "d"\).*
+
+statement error
+SELECT count(*) FROM s.b WHERE year(d) IS NOT NULL
+----
+invalid date field format: "\xFFa", expected format is (YYYY-MM-DD)
+
+query II
+EXPLAIN SELECT count(*) FROM s.b WHERE strftime(ts, '%Y') IS NOT NULL
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_strftime\("ts", '%Y'\).*
+
+statement error
+SELECT count(*) FROM s.b WHERE strftime(ts, '%Y') IS NOT NULL
+----
+invalid timestamp field format: "\xFFa", expected format is
+
+# an error of a statement that runs before the scan
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT 1', preliminary_queries = ['SELECT duckdb_date(CAST(x''ff61'' AS TEXT))'])
+----
+Failed to execute query: Conversion Error: invalid date field format: "\xFFa", expected format is (YYYY-MM-DD)

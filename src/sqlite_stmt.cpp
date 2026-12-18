@@ -36,7 +36,7 @@ int SQLiteStatement::Step() {
 	if (rc == SQLITE_DONE) {
 		return false;
 	}
-	throw std::runtime_error(string(sqlite3_errmsg(db)));
+	SQLiteUtils::ThrowError(db);
 }
 int SQLiteStatement::GetType(idx_t col) {
 	D_ASSERT(stmt);
@@ -66,6 +66,16 @@ void SQLiteStatement::Close() {
 	stmt = nullptr;
 }
 
+static Exception SQLiteTypeMismatch(sqlite3_stmt *stmt, idx_t col_idx, const string &expected, int sqlite_column_type) {
+	auto text = const_char_ptr_cast(sqlite3_column_text(stmt, int(col_idx)));
+	auto size = NumericCast<idx_t>(sqlite3_column_bytes(stmt, int(col_idx)));
+	auto message = SQLiteUtils::TypeMismatchMessage(sqlite3_column_name(stmt, int(col_idx)), expected,
+	                                                string(text ? text : "", size), sqlite_column_type);
+	message += "\n* SET sqlite_all_varchar=true to load all columns as VARCHAR "
+	           "and skip type conversions";
+	return Exception(ExceptionType::MISMATCH_TYPE, message);
+}
+
 void SQLiteStatement::CheckTypeMatches(const SqliteBindData &bind_data, int sqlite_column_type,
                                        int expected_type, idx_t col_idx) {
 	D_ASSERT(stmt);
@@ -74,28 +84,14 @@ void SQLiteStatement::CheckTypeMatches(const SqliteBindData &bind_data, int sqli
 		return;
 	}
 	if (sqlite_column_type != expected_type) {
-		auto column_name = string(sqlite3_column_name(stmt, int(col_idx)));
-		auto text = sqlite3_column_text(stmt, int(col_idx));
-		auto value_as_text = text ? string((const char *)text) : string();
-		auto message = "Invalid type in column \"" + column_name + "\": column was declared as " +
-		               SQLiteUtils::TypeToString(expected_type) + ", found \"" + value_as_text + "\" of type \"" +
-		               SQLiteUtils::TypeToString(sqlite_column_type) + "\" instead.";
-		message += "\n* SET sqlite_all_varchar=true to load all columns as VARCHAR "
-		           "and skip type conversions";
-		throw Exception(ExceptionType::MISMATCH_TYPE, message);
+		throw SQLiteTypeMismatch(stmt, col_idx, "column was declared as " + SQLiteUtils::TypeToString(expected_type),
+		                         sqlite_column_type);
 	}
 }
 
 void SQLiteStatement::CheckTypeIsFloatOrInteger(int sqlite_column_type, idx_t col_idx) {
 	if (sqlite_column_type != SQLITE_FLOAT && sqlite_column_type != SQLITE_INTEGER) {
-		auto column_name = string(sqlite3_column_name(stmt, int(col_idx)));
-		auto text = sqlite3_column_text(stmt, int(col_idx));
-		auto value_as_text = text ? string((const char *)text) : string();
-		auto message = "Invalid type in column \"" + column_name + "\": expected float or integer, found \"" +
-		               value_as_text + "\" of type \"" + SQLiteUtils::TypeToString(sqlite_column_type) + "\" instead.";
-		message += "\n* SET sqlite_all_varchar=true to load all columns as VARCHAR "
-		           "and skip type conversions";
-		throw Exception(ExceptionType::MISMATCH_TYPE, message);
+		throw SQLiteTypeMismatch(stmt, col_idx, "expected float or integer", sqlite_column_type);
 	}
 }
 

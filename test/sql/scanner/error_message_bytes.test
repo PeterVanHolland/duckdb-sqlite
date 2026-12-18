@@ -1,0 +1,222 @@
+# name: test/sql/scanner/error_message_bytes.test
+# description: An error of a scan shows a value or a column name that is not valid UTF-8 with its bytes escaped
+# group: [scanner]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/error_message_bytes.db' AS s (TYPE SQLITE)
+
+statement ok
+CALL sqlite_query('s',
+'CREATE TABLE b (k INTEGER PRIMARY KEY, i INTEGER, f DOUBLE, v VARCHAR, d DATE, ts TIMESTAMP, t TIME)')
+
+# the bytes FF 61 as a text, and as a blob in the VARCHAR column
+statement ok
+CALL sqlite_query('s', 'INSERT INTO b SELECT 1, x, x, x''ff61'', x, x, x FROM (SELECT CAST(x''ff61'' AS TEXT) AS x)')
+
+statement error
+SELECT i FROM s.b WHERE k = 1
+----
+Mismatch Type Error: Invalid type in column "i": column was declared as integer, found "\xFFa" of type "text" instead.
+
+statement error
+SELECT f FROM s.b WHERE k = 1
+----
+Invalid type in column "f": expected float or integer, found "\xFFa" of type "text" instead.
+
+statement error
+SELECT v FROM s.b WHERE k = 1
+----
+Invalid type in column "v": column was declared as text, found "\xFFa" of type "blob" instead.
+
+statement error
+SELECT d FROM s.b WHERE k = 1
+----
+Conversion Error: invalid date field format: "\xFFa", expected format is (YYYY-MM-DD)
+
+statement error
+SELECT ts FROM s.b WHERE k = 1
+----
+invalid timestamp field format: "\xFFa", expected format is
+
+statement error
+SELECT t FROM s.b WHERE k = 1
+----
+time field value out of range: "\xFFa", expected format is
+
+# the same conversions of sqlite_query
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT d FROM b WHERE k = 1', column_types = ['DATE'])
+----
+invalid date field format: "\xFFa", expected format is (YYYY-MM-DD)
+
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT ts FROM b WHERE k = 1', column_types = ['TIMESTAMP'])
+----
+invalid timestamp field format: "\xFFa", expected format is
+
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT t FROM b WHERE k = 1', column_types = ['TIME'])
+----
+time field value out of range: "\xFFa", expected format is
+
+# a text that is valid UTF-8 is shown as it is
+statement ok
+CALL sqlite_query('s', 'INSERT INTO b (k, i, d) VALUES (2, ''é'', ''é'')')
+
+statement error
+SELECT i FROM s.b WHERE k = 2
+----
+Invalid type in column "i": column was declared as integer, found "é" of type "text" instead.
+
+statement error
+SELECT d FROM s.b WHERE k = 2
+----
+invalid date field format: "é", expected format is (YYYY-MM-DD)
+
+# and keeps the error of the parser
+statement ok
+CALL sqlite_query('s', 'INSERT INTO b (k, d) VALUES (4, ''99999999-01-01'')')
+
+statement error
+SELECT d FROM s.b WHERE k = 4
+----
+date field value out of range: "99999999-01-01"
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO b (k, d) VALUES (7, '''')')
+
+statement error
+SELECT d FROM s.b WHERE k = 7
+----
+invalid date field format: "", expected format is (YYYY-MM-DD)
+
+# also when the text is not valid UTF-8
+statement ok
+CALL sqlite_query('s', 'INSERT INTO b (k, d) VALUES (5, CAST(x''39393939393939392d30312d3031ff'' AS TEXT))')
+
+statement error
+SELECT d FROM s.b WHERE k = 5
+----
+date field value out of range: "99999999-01-01\xFF"
+
+# a value is shown with the bytes behind a zero byte, which DuckDB writes as \0 in an error
+statement ok
+CALL sqlite_query('s', 'INSERT INTO b (k, i, f, d) SELECT 6, x, x, x FROM (SELECT CAST(x''00ff61'' AS TEXT) AS x)')
+
+statement error
+SELECT i FROM s.b WHERE k = 6
+----
+Invalid type in column "i": column was declared as integer, found "\0\xFFa" of type "text" instead.
+
+statement error
+SELECT f FROM s.b WHERE k = 6
+----
+Invalid type in column "f": expected float or integer, found "\0\xFFa" of type "text" instead.
+
+statement error
+SELECT d FROM s.b WHERE k = 6
+----
+invalid date field format: "\0\xFFa", expected format is (YYYY-MM-DD)
+
+# characters of several bytes stay, a byte that starts none is escaped
+statement ok
+CALL sqlite_query('s', 'INSERT INTO b (k, i) VALUES (8, CAST(x''c3a9ff'' AS TEXT)), (9, CAST(x''61c3'' AS TEXT))')
+
+statement error
+SELECT i FROM s.b WHERE k = 8
+----
+Invalid type in column "i": column was declared as integer, found "é\xFF" of type "text" instead.
+
+statement error
+SELECT i FROM s.b WHERE k = 9
+----
+Invalid type in column "i": column was declared as integer, found "a\xC3" of type "text" instead.
+
+# a date in front of a byte that is not valid UTF-8 is still read
+statement ok
+CALL sqlite_query('s', 'INSERT INTO b (k, d) VALUES (3, CAST(x''323032342d30312d3032ff'' AS TEXT))')
+
+query I
+SELECT d FROM s.b WHERE k = 3
+----
+2024-01-02
+
+# column names with the byte FF, and a view that names a column with it
+statement ok
+CALL sqlite_query('s', 'CREATE TABLE n1 (zz INTEGER)')
+
+statement ok
+CALL sqlite_query('s', 'CREATE TABLE n2 (yy DOUBLE)')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW vv AS SELECT 1 AS x')
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO n1 VALUES (''x'')')
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO n2 VALUES (''y'')')
+
+statement ok
+BEGIN
+
+statement ok
+CALL sqlite_query('s', 'PRAGMA writable_schema = ON')
+
+statement ok
+CALL sqlite_query('s', 'UPDATE sqlite_master SET sql =
+CAST(x''435245415445205441424c45206e31202822ff7a2220494e544547455229'' AS TEXT) WHERE name = ''n1''')
+
+statement ok
+CALL sqlite_query('s', 'UPDATE sqlite_master SET sql =
+CAST(x''435245415445205441424c45206e32202822ff792220444f55424c4529'' AS TEXT) WHERE name = ''n2''')
+
+statement ok
+CALL sqlite_query('s', 'UPDATE sqlite_master SET sql =
+CAST(x''43524541544520564945572076762041532053454c454354205bff715d2046524f4d2062'' AS TEXT) WHERE name = ''vv''')
+
+statement ok
+COMMIT
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH '{TEST_DIR}/error_message_bytes.db' AS s (TYPE SQLITE)
+
+statement error
+SELECT * FROM s.n1
+----
+Invalid type in column "\xFFz": column was declared as integer, found "x" of type "text" instead.
+
+statement error
+SELECT * FROM s.n2
+----
+Invalid type in column "\xFFy": expected float or integer, found "y" of type "text" instead.
+
+# an error of SQLite that quotes a name, raised when the statement is prepared
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT * FROM vv')
+----
+Failed to prepare query: no such column: \xFFq
+
+# and one that is raised when a statement runs, a text that starts with a brace is not read as JSON
+statement ok
+CALL sqlite_query('s', 'CREATE TABLE c1 (i INTEGER)')
+
+statement ok
+CALL sqlite_query('s',
+'CREATE TRIGGER tr BEFORE INSERT ON c1 BEGIN SELECT RAISE(ABORT, CAST(x''7bff'' AS TEXT)); END')
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH '{TEST_DIR}/error_message_bytes.db' AS s (TYPE SQLITE)
+
+statement error
+INSERT INTO s.c1 VALUES (0)
+----
+Invalid Error: {\xFF
