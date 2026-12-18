@@ -2474,20 +2474,29 @@ string SQLiteSQLWriter::WriteGlob(const string &str, const string &pattern, stri
 		return glob(pattern);
 	}
 	string literal;
-	switch (SQLiteClassifyGlob(pattern, literal)) {
+	auto match = SQLiteClassifyGlob(pattern, literal);
+	// SQLite raises an error for a GLOB pattern that is longer than its limit
+	auto start = SQLiteGlobEscape(literal) + "*";
+	auto &db = SQLiteTransaction::Get(context, catalog).GetDB();
+	bool start_fits = start.size() <= NumericCast<idx_t>(sqlite3_limit(db.db, SQLITE_LIMIT_LIKE_PATTERN_LENGTH, -1));
+	switch (match) {
 	case SQLiteGlobMatch::EXACT:
 		return "(" + str + " = " + WriteConstant(Value(literal)) + ")";
 	case SQLiteGlobMatch::PREFIX:
+		if (!start_fits) {
+			return "(substr(CAST(" + str + " AS BLOB), 1, " + to_string(literal.size()) +
+			       ") = " + WriteConstant(Value::BLOB_RAW(literal)) + ")";
+		}
 		// SQLite's GLOB stops at a NUL byte of the string, which a prefix does not reach
-		return glob(SQLiteGlobEscape(literal) + "*");
+		return glob(start);
 	case SQLiteGlobMatch::SUFFIX:
 		return "(substr(CAST(" + str + " AS BLOB), -" + to_string(literal.size()) +
 		       ") = " + WriteConstant(Value::BLOB_RAW(literal)) + ")";
 	case SQLiteGlobMatch::INFIX:
 		return "(instr(" + str + ", " + WriteConstant(Value(literal)) + ") > 0)";
 	default:
-		if (!literal.empty()) {
-			prefix = glob(SQLiteGlobEscape(literal) + "*");
+		if (!literal.empty() && start_fits) {
+			prefix = glob(start);
 		}
 		return string();
 	}
