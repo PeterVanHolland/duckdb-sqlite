@@ -1,0 +1,158 @@
+# name: test/sql/remote_pushdown/remote_pushdown_compared_constants.test
+# description: A query is not pushed down when SQLite would compute a function for a constant of its WHERE clause
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_compared_constants.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_compared_constants.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE l.empty (d DOUBLE, e DOUBLE, x VARCHAR)
+
+statement ok
+CREATE TABLE l.finite (d DOUBLE, e DOUBLE, x VARCHAR)
+
+statement ok
+INSERT INTO l.finite VALUES (1.5, 0.0, '1'), (NULL, 1.0, '2'), (3.0, 'inf', '3'), (-4.0, 1.0, '4')
+
+# SQLite puts the constant of the comparison in place of the column, DuckDB executes the query
+query II
+EXPLAIN SELECT count(*) FROM s.empty WHERE d = -1 AND sqrt(d) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# without a function of the compared column in a WHERE clause the query is pushed down
+query II
+EXPLAIN SELECT count(*), sum(sqrt(d)) FROM s.finite WHERE sqrt(e) IS NULL AND d = 3 AND d > 0 AND x IS NOT NULL
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE sqrt(e) IS NULL AND e = d
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# SQLite does not do it in an UPDATE or a DELETE of one table
+query II
+EXPLAIN UPDATE s.finite SET x = 'u' WHERE d = -1 AND sqrt(d) IS NULL
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN DELETE FROM s.finite WHERE d = -1 AND sqrt(d) IS NULL
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# the definition of a view is stored as it is
+statement ok
+CREATE VIEW s.compared AS SELECT d FROM s.finite WHERE d = 3 AND abs(d) > 0
+
+# the results are the same with and without remote pushdown
+foreach db l s
+
+# no row is read
+query I
+SELECT count(*) FROM {db}.empty WHERE d = -1 AND sqrt(d) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty WHERE d = 0 AND (d / d) IS NULL
+----
+0
+
+# no row has the value
+query I
+SELECT count(*) FROM {db}.finite WHERE sqrt(d) IS NULL AND d = -1
+----
+0
+
+query I
+SELECT count(*) FROM {db}.finite WHERE (e / d) IS NULL AND d = 0
+----
+0
+
+# another function, a cast, the constant in front, IN with one value
+query I
+SELECT count(*) FROM {db}.finite WHERE ln(d) IS NULL AND d = -1
+----
+0
+
+query I
+SELECT count(*) FROM {db}.finite WHERE CAST(x AS INTEGER) > 5 AND x = 'abc'
+----
+0
+
+query I
+SELECT count(*) FROM {db}.finite WHERE sqrt(d) IS NULL AND -1 = d
+----
+0
+
+query I
+SELECT count(*) FROM {db}.finite WHERE sqrt(d) IS NULL AND d IN (-1)
+----
+0
+
+# the comparison in a join condition, in the terms of an OR
+query I
+SELECT count(*) FROM {db}.empty a JOIN {db}.finite b ON a.d = -1 AND sqrt(a.d) IS NULL JOIN {db}.finite c ON b.x = c.x
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty WHERE (d = -1 AND sqrt(d) IS NULL) OR (d = -1 AND ln(d) IS NULL)
+----
+0
+
+# the comparison and the function in different queries
+query I
+SELECT count(*) FROM (SELECT * FROM {db}.finite WHERE d = -1) q WHERE sqrt(d) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM {db}.finite WHERE ln(d) IS NULL) q WHERE d = -1
+----
+0
+
+query I
+WITH a AS (SELECT d FROM {db}.empty WHERE d = -1), b AS (SELECT d FROM a WHERE sqrt(d) IS NULL) SELECT count(*) FROM b
+----
+0
+
+query I
+SELECT count(*) FROM {db}.compared
+----
+1
+
+# an UPDATE with a FROM clause, a DELETE with a USING clause
+statement ok
+UPDATE {db}.finite SET x = 'u' FROM {db}.empty a WHERE a.d = -1 AND sqrt(a.d) IS NULL
+
+statement ok
+DELETE FROM {db}.finite USING {db}.empty a WHERE a.d = -1 AND sqrt(a.d) IS NULL
+
+statement ok
+DELETE FROM {db}.finite USING {db}.empty a JOIN {db}.finite b ON a.d = -1 AND sqrt(a.d) IS NULL WHERE finite.x = b.x
+
+query II
+SELECT count(*), count(*) FILTER (WHERE x = 'u') FROM {db}.finite
+----
+4	0
+
+# a row has the value, DuckDB computes the NaN
+query I
+SELECT count(*) FROM {db}.finite WHERE d = 1.5 AND ((d - 1.5) / (d - 1.5)) IS NULL
+----
+0
+
+endloop

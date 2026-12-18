@@ -74,6 +74,7 @@ SQLiteWriterResult SQLiteSQLWriter::WriteQuery(ClientContext &context, SQLiteCat
 	writer.result_node = &node;
 	SQLiteWriterResult result;
 	result.sql = writer.WriteQueryNode(node);
+	writer.VerifyComparedColumns();
 	return result;
 }
 
@@ -1719,6 +1720,68 @@ string SQLiteSQLWriter::WriteDisjunction(const ConjunctionExpression &disjunctio
 		remaining += (remaining.empty() ? "(" : " OR (") + conjuncts + ")";
 	}
 	return result + " AND (" + remaining + "))";
+}
+
+//! The column of an expression that compares a column with a constant, by = or by IN with a single value
+static optional_ptr<const ParsedExpression> SQLiteGetComparedColumn(const ParsedExpression &expr) {
+	optional_ptr<const ParsedExpression> column;
+	optional_ptr<const ParsedExpression> constant;
+	if (expr.GetExpressionType() == ExpressionType::COMPARE_EQUAL) {
+		auto &comparison = expr.Cast<ComparisonExpression>();
+		column = &comparison.Left();
+		constant = &comparison.Right();
+	} else if (expr.GetExpressionType() == ExpressionType::COMPARE_IN &&
+	           expr.Cast<OperatorExpression>().GetChildren().size() == 2) {
+		auto &children = expr.Cast<OperatorExpression>().GetChildren();
+		column = children[0].get();
+		constant = children[1].get();
+	} else {
+		return nullptr;
+	}
+	if (column->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		std::swap(column, constant);
+	}
+	Value value;
+	if (column->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+	    !SQLiteCapabilities::TryGetConstantValue(*constant, value)) {
+		return nullptr;
+	}
+	return column;
+}
+
+void SQLiteSQLWriter::CollectComparedColumns(const ParsedExpression &expr, bool is_operand) {
+	auto compared = SQLiteGetComparedColumn(expr);
+	if (compared) {
+		compared_columns.insert(compared->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+	}
+	if (is_operand && expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		operand_columns.insert(expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+	}
+	is_operand = is_operand || expr.GetExpressionClass() == ExpressionClass::FUNCTION ||
+	             expr.GetExpressionClass() == ExpressionClass::CAST;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { CollectComparedColumns(child, is_operand); });
+}
+
+void SQLiteSQLWriter::CollectComparedColumns(const TableRef &ref) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	CollectComparedColumns(*join.left);
+	CollectComparedColumns(*join.right);
+	if (join.condition) {
+		CollectComparedColumns(*join.condition, false);
+	}
+}
+
+void SQLiteSQLWriter::VerifyComparedColumns() {
+	for (auto &column : compared_columns) {
+		if (operand_columns.count(column) > 0) {
+			// SQLite puts the constant in place of the column and computes the function before it reads a row
+			throw SQLitePushdownNotSupported("a function of a column that the query compares with a constant");
+		}
+	}
 }
 
 //! Whether an expression contains an aggregate or a window function (outside of subqueries)
@@ -4235,6 +4298,12 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 	// a sum or cast in the select list of the result can be returned as text, unless the result is ordered by it
 	bool result_values = result_node.get() == &node && !SQLiteOrdersByResultValue(node);
 	result_node = nullptr;
+	if (node.where_clause) {
+		CollectComparedColumns(*node.where_clause, false);
+	}
+	if (node.from_table) {
+		CollectComparedColumns(*node.from_table);
+	}
 	if (node.qualify || SQLiteRequiresHavingFilter(node)) {
 		return WriteFilteredSelectNode(node);
 	}
@@ -4593,6 +4662,13 @@ string SQLiteSQLWriter::WriteDMLCondition(const string &condition) {
 string SQLiteSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 	auto &table = GetTargetTable(*node.table);
 	string result = WriteCTEMap(node.cte_map);
+	if (node.from_table) {
+		// SQLite runs an UPDATE with a FROM clause as a query
+		CollectComparedColumns(*node.from_table);
+		if (node.set_info->condition) {
+			CollectComparedColumns(*node.set_info->condition, false);
+		}
+	}
 	table_scopes.emplace_back();
 	table_scopes.back().push_back(node.table);
 	if (node.from_table) {
@@ -4624,6 +4700,13 @@ string SQLiteSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 string SQLiteSQLWriter::WriteDeleteNode(const DeleteQueryNode &node) {
 	auto &table = GetTargetTable(*node.table);
 	string result = WriteCTEMap(node.cte_map);
+	if (!node.using_clauses.empty() && node.condition) {
+		// the USING clause is written as a subquery with the condition
+		CollectComparedColumns(*node.condition, false);
+	}
+	for (auto &using_clause : node.using_clauses) {
+		CollectComparedColumns(*using_clause);
+	}
 	table_scopes.emplace_back();
 	table_scopes.back().push_back(node.table);
 	dml_target = &table;
