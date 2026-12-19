@@ -10,9 +10,51 @@
 namespace duckdb {
 
 SQLiteTableEntry::SQLiteTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
-                                   bool all_varchar, vector<bool> utf8_text_affinity_p)
+                                   bool all_varchar, vector<bool> utf8_text_affinity_p, SQLiteTableShape shape)
     : TableCatalogEntry(catalog, schema, info), all_varchar(all_varchar),
-      utf8_text_affinity(std::move(utf8_text_affinity_p)), columns(std::move(info.columns)) {
+      utf8_text_affinity(std::move(utf8_text_affinity_p)), rowid_name(std::move(shape.rowid_name)),
+      integer_primary_key(std::move(shape.integer_primary_key)), generated_columns(shape.generated_columns),
+      columns(std::move(info.columns)) {
+}
+
+void SQLiteTableEntry::LoadIndexes(ClientContext &context) {
+	if (indexes_loaded) {
+		return;
+	}
+	SQLiteTableShape shape;
+	shape.rowid_name = rowid_name;
+	shape.integer_primary_key = integer_primary_key;
+	auto &db = Transaction::Get(context, catalog).Cast<SQLiteTransaction>().GetDB(context);
+	indexed_columns = db.GetIndexedColumns(name.GetIdentifierName(), shape, non_binary_unique_key);
+	indexes_loaded = true;
+}
+
+const case_insensitive_set_t &SQLiteTableEntry::GetIndexedColumns(ClientContext &context) {
+	lock_guard<mutex> guard(metadata_lock);
+	LoadIndexes(context);
+	return indexed_columns;
+}
+
+bool SQLiteTableEntry::HasNonBinaryUniqueKey(ClientContext &context) {
+	lock_guard<mutex> guard(metadata_lock);
+	LoadIndexes(context);
+	return non_binary_unique_key;
+}
+
+bool SQLiteTableEntry::GetRowIdInfo(SQLiteDB &db, RowIdInfo &info) {
+	lock_guard<mutex> guard(metadata_lock);
+	if (!row_id_info_loaded) {
+		row_id_info = RowIdInfo();
+		has_row_id_info = db.GetRowIdInfo(name.GetIdentifierName(), rowid_name, row_id_info);
+		row_id_info_loaded = true;
+	}
+	info = row_id_info;
+	return has_row_id_info;
+}
+
+void SQLiteTableEntry::ClearRowIdInfo() {
+	lock_guard<mutex> guard(metadata_lock);
+	row_id_info_loaded = false;
 }
 
 const ColumnList &SQLiteTableEntry::GetColumns() const {
@@ -40,10 +82,10 @@ TableFunction SQLiteTableEntry::GetScanFunction(ClientContext &context, unique_p
 	result->utf8_text_affinity = utf8_text_affinity;
 
 	auto &transaction = Transaction::Get(context, catalog).Cast<SQLiteTransaction>();
-	auto &db = transaction.GetDB();
+	auto &db = transaction.GetDB(context);
 
-	db.TryGetRowIdName(name.GetIdentifierName(), result->rowid_name);
-	if (!db.GetRowIdInfo(name.GetIdentifierName(), result->rowid_name, result->row_id_info)) {
+	result->rowid_name = rowid_name;
+	if (!GetRowIdInfo(db, result->row_id_info)) {
 		result->rows_per_group = optional_idx();
 	}
 
@@ -74,7 +116,7 @@ TableFunction SQLiteTableEntry::GetScanFunction(ClientContext &context, unique_p
 		result->rows_per_group = optional_idx();
 	}
 	result->qualified_table_name = QualifiedName(ParentCatalog().GetName(), ParentSchema().name, name);
-	result->context_ptr = transaction.context;
+	result->context_ptr = context.shared_from_this();
 
 	bind_data = std::move(result);
 	TableFunction function = SqliteScanFunction();
@@ -90,13 +132,11 @@ TableFunction SQLiteTableEntry::GetScanFunction(ClientContext &context, unique_p
 
 TableStorageInfo SQLiteTableEntry::GetStorageInfo(ClientContext &context) {
 	auto &transaction = Transaction::Get(context, catalog).Cast<SQLiteTransaction>();
-	auto &db = transaction.GetDB();
+	auto &db = transaction.GetDB(context);
 	TableStorageInfo result;
 
 	RowIdInfo info;
-	string rowid_name;
-	db.TryGetRowIdName(name.GetIdentifierName(), rowid_name);
-	if (!db.GetRowIdInfo(name.GetIdentifierName(), rowid_name, info)) {
+	if (!GetRowIdInfo(db, info)) {
 		// probably
 		result.cardinality = 10000;
 	} else {
@@ -105,6 +145,18 @@ TableStorageInfo SQLiteTableEntry::GetStorageInfo(ClientContext &context) {
 
 	result.index_info = db.GetIndexInfo(name.GetIdentifierName());
 	return result;
+}
+
+string SQLiteTableEntry::GetWriteRowIdName(SQLiteDB &db) const {
+	auto table_name = name.GetIdentifierName();
+	auto current_rowid_name = db.GetRowIdName(table_name);
+	if (current_rowid_name != rowid_name) {
+		// the scan read the row ids by the name of this entry, which can now address a column
+		throw TransactionException("Cannot update or delete rows of SQLite table \"%s\": its columns were changed in "
+		                           "SQLite directly in this transaction",
+		                           table_name);
+	}
+	return current_rowid_name;
 }
 
 dbconnector::attached::AttachedTable SQLiteTableEntry::Lookup(ClientContext &ctx, QualifiedName name) {

@@ -11,6 +11,14 @@
 #include <stdint.h>
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
@@ -75,7 +83,10 @@ static unique_ptr<FunctionData> SqliteBind(ClientContext &context, TableFunction
 	vector<unique_ptr<Constraint>> constraints;
 
 	result->all_varchar = SQLiteUtils::AllVarchar(context);
-	db.GetTableInfo(result->table_name, columns, constraints, result->all_varchar, result->utf8_text_affinity);
+	SQLiteTableShape shape;
+	db.GetTableInfo(result->table_name, db.IsUTF8(), columns, constraints, result->all_varchar,
+	                result->utf8_text_affinity, shape);
+	result->rowid_name = shape.rowid_name;
 	for (auto &column : columns.Logical()) {
 		names.emplace_back(column.GetName());
 		return_types.push_back(column.GetType());
@@ -85,7 +96,6 @@ static unique_ptr<FunctionData> SqliteBind(ClientContext &context, TableFunction
 		throw std::runtime_error("no columns for table " + result->table_name);
 	}
 
-	db.TryGetRowIdName(result->table_name, result->rowid_name);
 	if (!db.GetRowIdInfo(result->table_name, result->rowid_name, result->row_id_info)) {
 		result->rows_per_group = optional_idx();
 	}
@@ -177,7 +187,7 @@ static void SqliteUseTransactionDB(ClientContext &context, const SqliteBindData 
                                    SqliteLocalState &local_state) {
 	local_state.stmt.Close();
 	local_state.stmt_sql.clear();
-	local_state.db = &SqliteGetTransaction(context, bind_data).GetDB();
+	local_state.db = &SqliteGetTransaction(context, bind_data).GetDB(context);
 	local_state.owned_db.Close();
 }
 
@@ -302,9 +312,9 @@ SqliteInitLocalState(ExecutionContext &context, TableFunctionInitInput &input, G
 	if (!bind_data.catalog_name.empty()) {
 		auto attached_catalog = SQLiteCatalog::Lookup(context.client, bind_data.catalog_name);
 		SQLiteCatalog &catalog = attached_catalog.Get<SQLiteCatalog>();
-		result->db = &SQLiteTransaction::Get(context.client, catalog).GetDB();
+		result->db = &SQLiteTransaction::Get(context.client, catalog).GetDB(context.client);
 	} else if (gstate.use_transaction_db) {
-		result->db = &SqliteGetTransaction(context.client, bind_data).GetDB();
+		result->db = &SqliteGetTransaction(context.client, bind_data).GetDB(context.client);
 	}
 	if (!SqliteParallelStateNext(context.client, bind_data, *result, gstate)) {
 		result->done = true;
@@ -315,16 +325,20 @@ SqliteInitLocalState(ExecutionContext &context, TableFunctionInitInput &input, G
 static unique_ptr<GlobalTableFunctionState> SqliteInitGlobalState(ClientContext &context,
                                                                   TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->Cast<SqliteBindData>();
-	if (!bind_data.preliminary_queries.empty()) {
+	if (bind_data.modifies_database) {
 		D_ASSERT(!bind_data.catalog_name.empty());
 		auto attached_catalog = SQLiteCatalog::Lookup(context, bind_data.catalog_name);
 		auto &transaction = SQLiteTransaction::Get(context, attached_catalog.Get<SQLiteCatalog>());
-		for (auto &query : bind_data.preliminary_queries) {
-			transaction.GetDB().Execute(query);
+		if (!bind_data.preliminary_queries.empty()) {
+			for (auto &query : bind_data.preliminary_queries) {
+				transaction.GetDB(context).Execute(query);
+			}
+			if (bind_data.clear_catalog_cache) {
+				transaction.ClearCatalogCache();
+			}
 		}
-		if (bind_data.clear_catalog_cache) {
-			transaction.ClearCatalogCache();
-		}
+		// the statements of the transaction that are bound after this one read the row id ranges again
+		transaction.ClearRowIdInfo();
 	}
 	auto result = make_uniq<SqliteGlobalState>(SqliteMaxThreads(context, input.bind_data.get()));
 	result->position = 0;
@@ -437,7 +451,7 @@ static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChu
 		auto attached_catalog = SQLiteCatalog::Lookup(context, bind_data.catalog_name);
 		SQLiteCatalog &catalog = attached_catalog.Get<SQLiteCatalog>();
 		auto &transaction = SQLiteTransaction::Get(context, catalog);
-		auto &con = transaction.GetDB();
+		auto &con = transaction.GetDB(context);
 		int64_t affected_rows;
 		if (bind_data.params.empty()) {
 			affected_rows = con.Execute(bind_data.sql);
@@ -573,6 +587,11 @@ static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChu
 						                              "load all columns as VARCHAR and skip type conversions");
 					}
 					break;
+				case LogicalTypeId::TIME:
+					// SQLite's time() returns HH:MM:SS - numbers are read as seconds since midnight
+					FlatVector::GetDataMutable<dtime_t>(out_vec)[out_idx] =
+					    SQLiteUtils::ToTime(SQLiteUtils::ReadColumn(raw, col));
+					break;
 				case LogicalTypeId::BLOB:
 					FlatVector::GetDataMutable<string_t>(out_vec)[out_idx] = StringVector::AddStringOrBlob(
 					    out_vec, (const char *)sqlite3_column_blob(raw, col), sqlite3_column_bytes(raw, col));
@@ -618,7 +637,7 @@ SqliteStatistics(ClientContext &context, const FunctionData *bind_data_p,
 }
 */
 
-static void SqliteScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data_p,
+static void SqliteScanSerialize(Serializer &serializer, const optional_ptr<const FunctionData> bind_data_p,
                                 const BoundTableFunction &function) {
 	throw NotImplementedException("SqliteScanSerialize");
 }
@@ -666,6 +685,32 @@ static unique_ptr<FunctionData> AttachBind(ClientContext &context, TableFunction
 	return std::move(result);
 }
 
+static void CreateTableView(Connection &con, const string &file_name, const string &table_name, bool overwrite) {
+	// construct the `sqlite_scan(<file>, <table>)` function expression
+	vector<unique_ptr<ParsedExpression>> arguments;
+	arguments.push_back(ConstantExpression::FromValue(Value(file_name)));
+	arguments.push_back(ConstantExpression::FromValue(Value(table_name)));
+	auto scan = make_uniq<TableFunctionRef>();
+	scan->function = make_uniq<FunctionExpression>("sqlite_scan", std::move(arguments));
+	// construct the `SELECT * FROM sqlite_scan(<file>, <table>)` statement
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(make_uniq<StarExpression>());
+	node->from_table = std::move(scan);
+	auto select = make_uniq<SelectStatement>();
+	select->node = std::move(node);
+
+	// construct the `CREATE [OR REPLACE] VIEW AS` statement using the select statement
+	auto info = make_uniq<CreateViewInfo>();
+	info->query = std::move(select);
+	info->temporary = false;
+	info->SetQualifiedName(QualifiedName(Identifier(), Identifier::InvalidSchema(), Identifier(table_name)));
+	info->on_conflict = overwrite ? OnCreateConflict::REPLACE_ON_CONFLICT : OnCreateConflict::ERROR_ON_CONFLICT;
+	auto statement = make_uniq<CreateStatement>();
+	statement->info = std::move(info);
+	// Execute the CREATE VIEW
+	con.Query(std::move(statement))->ThrowIfError("Failed to create view '" + table_name + "': ");
+}
+
 static void AttachFunction(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &data = data_p.bind_data->CastNoConst<AttachFunctionData>();
 	if (data.finished) {
@@ -679,8 +724,7 @@ static void AttachFunction(ClientContext &context, TableFunctionInput &data_p, D
 	{
 		auto tables = db.GetTables();
 		for (auto &table_name : tables) {
-			dconn.TableFunction("sqlite_scan", {Value(data.file_name), Value(table_name)})
-			    ->CreateView(Identifier(table_name), data.overwrite, false);
+			CreateTableView(dconn, data.file_name, table_name, data.overwrite);
 		}
 	}
 	{

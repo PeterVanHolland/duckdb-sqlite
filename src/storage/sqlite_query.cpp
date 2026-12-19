@@ -143,7 +143,7 @@ static unique_ptr<FunctionData> SQLiteQueryBind(ClientContext &context, TableFun
 	result->preliminary_queries = ExtractStringList(input, "preliminary_queries");
 	result->clear_catalog_cache = SQLiteQueryFlag(input, "clear_catalog_cache");
 
-	auto &con = transaction.GetDB();
+	auto &con = transaction.GetDB(context);
 	transaction.SetRanQuery();
 	bool suppress_output = SQLiteQueryFlag(input, "suppress_output");
 	// whether the statement writes to the database - statements without a result are assumed to write
@@ -192,6 +192,7 @@ static unique_ptr<FunctionData> SQLiteQueryBind(ClientContext &context, TableFun
 			input.table_function.call_return_type = StatementReturnType::CHANGED_ROWS;
 		}
 	}
+	result->modifies_database = modifies_database;
 	if (input.binder) {
 		// let DuckDB check the transaction (e.g. that a read-only transaction does not write), and rebind prepared
 		// statements when the catalog changed
