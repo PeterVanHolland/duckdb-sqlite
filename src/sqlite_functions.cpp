@@ -1399,7 +1399,7 @@ static void SQLiteLeftRightFunction(sqlite3_context *context, int argc, sqlite3_
 	SQLiteRunFunction(context, [&]() {
 		int64_t pos = sqlite3_value_int64(argv[1]);
 		auto data = const_char_ptr_cast(sqlite3_value_text(argv[0]));
-		if (data && (LEFT ? SQLiteInSubstringRange(pos) : pos >= 0)) {
+		if (data && pos >= 0) {
 			// the first or last characters, without a copy of the string
 			auto size = NumericCast<idx_t>(sqlite3_value_bytes(argv[0]));
 			idx_t start = 0;
