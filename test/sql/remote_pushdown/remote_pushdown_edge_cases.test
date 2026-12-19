@@ -314,7 +314,7 @@ SELECT id, i + 1, i - j, i * 2, -i FROM {db}.mixed ORDER BY id
 column was declared as integer, found "1.7"
 
 statement error
-SELECT id FROM {db}.mixed WHERE i + 1 > 2.5 AND i + 1 < 3
+SELECT id FROM {db}.mixed WHERE i + j > 2.5 AND i + j < 4
 ----
 column was declared as integer, found "1.7"
 
