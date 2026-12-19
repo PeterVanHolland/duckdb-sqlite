@@ -580,8 +580,13 @@ static void SQLiteCollectSubqueryColumnRefs(const ParsedExpression &expr, case_i
 bool SQLiteCapabilities::SupportsSelectAliasUsage(const SelectNode &select) {
 	case_insensitive_map_t<idx_t> alias_definitions;
 	for (idx_t i = 0; i < select.select_list.size(); i++) {
-		auto &alias = select.select_list[i]->GetAlias().GetIdentifierName();
-		if (!alias.empty() && alias_definitions.find(alias) == alias_definitions.end()) {
+		// an unaliased item has an unset alias, which has no name to read
+		auto &alias_identifier = select.select_list[i]->GetAlias();
+		if (alias_identifier.empty()) {
+			continue;
+		}
+		auto &alias = alias_identifier.GetIdentifierName();
+		if (alias_definitions.find(alias) == alias_definitions.end()) {
 			alias_definitions[alias] = i;
 		}
 	}
@@ -882,8 +887,8 @@ bool SQLiteCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 			return false;
 		}
 		if (func.OrderBy() && !func.OrderBy()->orders.empty()) {
-			// ordered aggregates require SQLite 3.44 - the ORDER BY of aggregates whose result does not depend on the
-			// order is skipped (which is verified by the writer), string_agg is evaluated with duckdb_string_agg
+			// the ORDER BY of a string aggregate is written as it is, the ORDER BY of the aggregates whose result does
+			// not depend on the order is skipped (which is verified by the writer)
 			static const case_insensitive_set_t ORDERED_AGGREGATES = {
 			    "count", "count_star", "min",  "max",        "bool_and",     "bool_or",
 			    "sum",   "avg",        "mean", "string_agg", "group_concat", "listagg"};
@@ -1097,13 +1102,8 @@ bool SQLiteCapabilities::SupportsPushdown(const TableRef &ref) {
 		switch (join.type) {
 		case JoinType::INNER:
 		case JoinType::LEFT:
-			break;
 		case JoinType::RIGHT:
-			// RIGHT joins require SQLite 3.39 - they are serialized as a LEFT join with the sides swapped, which
-			// changes the order of the columns of an unqualified * (which is verified by the writer)
-			if (join.ref_type != JoinRefType::REGULAR || !join.condition) {
-				return false;
-			}
+		case JoinType::OUTER:
 			break;
 		case JoinType::SEMI:
 		case JoinType::ANTI:

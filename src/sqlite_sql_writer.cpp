@@ -746,7 +746,8 @@ bool SQLiteSQLWriter::CollectRelations(const TableRef &ref, vector<SQLiteRelatio
 	}
 	case TableReferenceType::SUBQUERY: {
 		auto &subquery = ref.Cast<SubqueryRef>();
-		relation.binding = subquery.alias.GetIdentifierName();
+		// the alias of an unaliased subquery is unset, it has no name to read
+		relation.binding = subquery.alias.empty() ? string() : subquery.alias.GetIdentifierName();
 		relation.types = InferQueryTypesCached(*subquery.subquery->node, &relation.names);
 		if (relation.types.empty()) {
 			// e.g. a LATERAL subquery
@@ -1486,10 +1487,9 @@ static string SQLiteComparisonOperator(ExpressionType type) {
 	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
 		return ">=";
 	case ExpressionType::COMPARE_DISTINCT_FROM:
-		// IS [NOT] DISTINCT FROM requires SQLite 3.39
-		return "IS NOT";
+		return "IS DISTINCT FROM";
 	case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
-		return "IS";
+		return "IS NOT DISTINCT FROM";
 	default:
 		throw InternalException("SQLiteSQLWriter: unsupported comparison type - should have been blocked by "
 		                        "SupportsPushdown");
@@ -1739,6 +1739,36 @@ static bool SQLiteContainsAggregateOrWindow(const ParsedExpression &expr) {
 	return result;
 }
 
+//! Whether an expression contains an aggregate function (outside of subqueries and window functions)
+static bool SQLiteContainsAggregate(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    SQLiteCapabilities::IsAggregateFunction(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY ||
+	    expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		return false;
+	}
+	bool result = false;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { result = result || SQLiteContainsAggregate(child); });
+	return result;
+}
+
+//! Whether a HAVING without GROUP BY has to be written as a filter over the SELECT - SQLite only accepts it when the
+//! select list has an aggregate
+static bool SQLiteRequiresHavingFilter(const SelectNode &node) {
+	if (!node.having || !node.groups.grouping_sets.empty()) {
+		return false;
+	}
+	for (auto &expr : node.select_list) {
+		if (SQLiteContainsAggregate(*expr)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 //! Whether a query returns at most one row - an aggregate without GROUP BY, or with LIMIT 0 / 1
 static bool SQLiteReturnsSingleRow(const QueryNode &node) {
 	for (auto &modifier : node.modifiers) {
@@ -1758,23 +1788,8 @@ static bool SQLiteReturnsSingleRow(const QueryNode &node) {
 		return false;
 	}
 	// every select-list entry must be an aggregate (or a constant)
-	std::function<bool(const ParsedExpression &)> has_aggregate = [&](const ParsedExpression &expr) {
-		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
-		    SQLiteCapabilities::IsAggregateFunction(
-		        expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
-			return true;
-		}
-		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY ||
-		    expr.GetExpressionClass() == ExpressionClass::WINDOW) {
-			return false;
-		}
-		bool result = false;
-		ParsedExpressionIterator::EnumerateChildren(
-		    expr, [&](const ParsedExpression &child) { result = result || has_aggregate(child); });
-		return result;
-	};
 	for (auto &expr : select.select_list) {
-		if (!has_aggregate(*expr)) {
+		if (!SQLiteContainsAggregate(*expr)) {
 			return false;
 		}
 	}
@@ -3154,6 +3169,12 @@ string SQLiteSQLWriter::WriteAggregateCall(const string &name, const vector<Func
 			RequireExtensionFunctions("sum of integers");
 			return "duckdb_sum(" + distinct_str + WriteExpression(arg(0)) + ")";
 		}
+		if (type.id() == LogicalTypeId::DOUBLE && !statement_mode) {
+			// DuckDB adds up the doubles one by one, SQLite compensates the rounding errors of the additions - a
+			// stored view keeps the plain function, DuckDB evaluates it again when it reads the view back
+			return string(name == "sum" ? "duckdb_fsum(" : "duckdb_favg(") + distinct_str + WriteExpression(arg(0)) +
+			       ")";
+		}
 		return string(name == "sum" ? "sum(" : "avg(") + distinct_str + WriteExpression(arg(0)) + ")";
 	}
 	if (name == "min" || name == "max") {
@@ -3252,25 +3273,26 @@ string SQLiteSQLWriter::WriteAggregate(const FunctionExpression &func, const str
 	if (func.OrderBy() && !func.OrderBy()->orders.empty()) {
 		auto &orders = func.OrderBy()->orders;
 		if (name == "string_agg" || name == "group_concat" || name == "listagg") {
-			RequireExtensionFunctions("an ordered " + name);
-			auto &config = DBConfig::GetConfig(context);
-			string order;
-			string keys;
+			// the values are concatenated in the order of the keys - a constant key does not order them
+			vector<OrderByNode> keys;
 			for (auto &entry : orders) {
-				auto order_type = config.ResolveOrder(context, entry.type);
-				auto null_order = config.ResolveNullOrder(context, order_type, entry.null_order);
-				order += order_type == OrderType::DESCENDING ? "D" : "A";
-				order += null_order == OrderByNullType::NULLS_FIRST ? "F" : "L";
+				Value constant;
+				if (SQLiteCapabilities::TryGetConstantValue(*entry.expression, constant)) {
+					continue;
+				}
 				auto key_type = RequireType(*entry.expression);
 				if (SQLiteGetRepresentation(key_type) == SQLiteRepresentation::OTHER ||
 				    key_type.id() == LogicalTypeId::DECIMAL || key_type.id() == LogicalTypeId::FLOAT) {
 					throw SQLitePushdownNotSupported("unsupported ORDER BY key of " + name);
 				}
-				keys += ", " + WriteExpression(*entry.expression);
+				keys.emplace_back(entry.type, entry.null_order, entry.expression->Copy());
 			}
 			auto separator = children.size() > 1 ? WriteExpression(children[1].GetExpression()) : string("','");
-			result = "duckdb_string_agg(" + WriteAs(children[0].GetExpression(), LogicalType::VARCHAR) + ", " +
-			         separator + ", '" + order + "'" + keys + ")";
+			result = "group_concat(" + WriteAs(children[0].GetExpression(), LogicalType::VARCHAR) + ", " + separator;
+			if (!keys.empty()) {
+				result += " ORDER BY " + WriteOrderList(keys);
+			}
+			result += ")";
 		} else {
 			if ((name == "sum" || name == "avg" || name == "mean") &&
 			    !SQLiteIsIntegerType(RequireType(children[0].GetExpression()))) {
@@ -3537,10 +3559,10 @@ string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref) {
 	bool requires_conversion = !ref.column_name_alias.empty() || table->generated_columns;
 	for (auto &column : columns.Logical()) {
 		auto column_name = WriteIdentifier(column.Name());
-		auto read = SQLiteColumnRead(*table, column, column_name);
-		if (!all_columns_referenced && referenced_columns.count(column.Name().GetIdentifierName()) == 0) {
-			// the column is not used by the query
-			read = string();
+		string read;
+		if (all_columns_referenced || referenced_columns.count(column.Name().GetIdentifierName()) > 0) {
+			// a column that is not used by the query is not converted - its type can be one that is not pushed down
+			read = SQLiteColumnRead(*table, column, column_name);
 		}
 		if (!read.empty()) {
 			requires_conversion = true;
@@ -3596,14 +3618,6 @@ string SQLiteSQLWriter::WriteTableRef(const TableRef &ref) {
 			          ")) AS " + WriteIdentifier(binding_name);
 			return result;
 		}
-		if (join.type == JoinType::RIGHT) {
-			if (unqualified_star) {
-				throw SQLitePushdownNotSupported("RIGHT JOIN with an unqualified *");
-			}
-			// SQLite 3.38 has no RIGHT JOIN - the sides are swapped
-			return "(" + WriteTableRef(*join.right) + " LEFT JOIN " + WriteTableRef(*join.left) + " ON " +
-			       WriteCondition(*join.condition) + ")";
-		}
 		string result = "(" + WriteTableRef(*join.left) + " ";
 		if (join.ref_type == JoinRefType::CROSS) {
 			// a CROSS JOIN determines the join order in SQLite - an inner join without a condition does not
@@ -3618,6 +3632,12 @@ string SQLiteSQLWriter::WriteTableRef(const TableRef &ref) {
 				break;
 			case JoinType::LEFT:
 				result += "LEFT JOIN ";
+				break;
+			case JoinType::RIGHT:
+				result += "RIGHT JOIN ";
+				break;
+			case JoinType::OUTER:
+				result += "FULL JOIN ";
 				break;
 			default:
 				throw InternalException("SQLiteSQLWriter: unsupported join type - should have been blocked by "
@@ -4215,8 +4235,7 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 	// a sum or cast in the select list of the result can be returned as text, unless the result is ordered by it
 	bool result_values = result_node.get() == &node && !SQLiteOrdersByResultValue(node);
 	result_node = nullptr;
-	if (node.qualify || (node.having && node.groups.grouping_sets.empty())) {
-		// SQLite 3.38 requires a GROUP BY for a HAVING
+	if (node.qualify || SQLiteRequiresHavingFilter(node)) {
 		return WriteFilteredSelectNode(node);
 	}
 	for (auto &modifier : node.modifiers) {
@@ -4226,15 +4245,6 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 		}
 	}
 	string result = WriteCTEMap(node.cte_map);
-	// whether the select list expands the columns of the FROM clause in their order
-	auto previous_unqualified_star = unqualified_star;
-	unqualified_star = false;
-	for (auto &expr : node.select_list) {
-		if (expr->GetExpressionClass() == ExpressionClass::STAR &&
-		    expr->Cast<StarExpression>().RelationName().empty()) {
-			unqualified_star = true;
-		}
-	}
 	table_scopes.emplace_back();
 	if (node.from_table) {
 		table_scopes.back().push_back(node.from_table);
@@ -4291,7 +4301,6 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 	}
 	result += WriteResultModifiers(node);
 	table_scopes.pop_back();
-	unqualified_star = previous_unqualified_star;
 	return result;
 }
 
@@ -5018,7 +5027,7 @@ void SQLiteSQLWriter::WriteCreateTable(CreateStatement &statement, SQLiteWriterR
 	create_table_as = false;
 	{
 		// verify that SQLite accepts the query - the table does not exist yet, so the statement cannot be prepared
-		auto &db = SQLiteTransaction::Get(context, catalog).GetDB();
+		auto &db = SQLiteTransaction::Get(context, catalog).GetDB(context);
 		string error;
 		if (!db.TryPrepareStrict(query_str, error)) {
 			throw SQLitePushdownNotSupported("SQLite cannot prepare the query: " + error);
