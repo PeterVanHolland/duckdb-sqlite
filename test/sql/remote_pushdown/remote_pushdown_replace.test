@@ -1,0 +1,282 @@
+# name: test/sql/remote_pushdown/remote_pushdown_replace.test
+# description: replace with an empty string to replace is NULL for a NULL replacement
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_replace.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_replace.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE l.t (k INTEGER, s VARCHAR, p VARCHAR, u VARCHAR)
+
+statement ok
+INSERT INTO l.t VALUES (1, 'abc', '', NULL), (2, 'abc', '', 'q'), (3, 'abc', 'b', NULL), (4, 'abc', 'b', 'q'), (5, NULL, '', 'q'), (6, 'abc', NULL, 'q'), (7, '', '', NULL), (8, 'abc', '', ''), (9, NULL, '', NULL), (10, 'abc', 'abc', '')
+
+statement ok
+CREATE TABLE l.o (k INTEGER, r VARCHAR)
+
+statement ok
+CREATE TABLE l.c (k INTEGER PRIMARY KEY, v VARCHAR, p VARCHAR)
+
+statement ok
+INSERT INTO l.c VALUES (1, 'abc', ''), (2, 'abc', 'b')
+
+# the results are the same with and without remote pushdown
+foreach db l s
+
+# an empty constant, another constant, a column
+query ITTT
+SELECT k, replace(s, '', u), replace(s, 'b', u), replace(s, p, u) FROM {db}.t ORDER BY k
+----
+1	NULL	NULL	NULL
+2	abc	aqc	abc
+3	NULL	NULL	NULL
+4	abc	aqc	aqc
+5	NULL	NULL	NULL
+6	abc	aqc	NULL
+7	NULL	NULL	NULL
+8	abc	ac	abc
+9	NULL	NULL	NULL
+10	abc	ac	(empty)
+
+# a constant replacement, a NULL replacement, a NULL string to replace
+query ITTTTT
+SELECT k, replace(s, '', 'x'), replace(s, p, 'x'), replace(s, '', NULL), replace(s, NULL, u), replace(s, 'b', NULL) FROM {db}.t ORDER BY k
+----
+1	abc	abc	NULL	NULL	NULL
+2	abc	abc	NULL	NULL	NULL
+3	abc	axc	NULL	NULL	NULL
+4	abc	axc	NULL	NULL	NULL
+5	NULL	NULL	NULL	NULL	NULL
+6	abc	NULL	NULL	NULL	NULL
+7	(empty)	(empty)	NULL	NULL	NULL
+8	abc	abc	NULL	NULL	NULL
+9	NULL	NULL	NULL	NULL	NULL
+10	abc	x	NULL	NULL	NULL
+
+# arguments that are expressions
+query ITTTT
+SELECT k, replace(s, '', u || 'x'), replace(s, p, upper(u)), replace(s || 'b', '', u), replace(s, '' || '', u) FROM {db}.t ORDER BY k
+----
+1	NULL	NULL	NULL	NULL
+2	abc	abc	abcb	abc
+3	NULL	NULL	NULL	NULL
+4	abc	aQc	abcb	abc
+5	NULL	NULL	NULL	NULL
+6	abc	NULL	abcb	abc
+7	NULL	NULL	NULL	NULL
+8	abc	abc	abcb	abc
+9	NULL	NULL	NULL	NULL
+10	abc	(empty)	abcb	abc
+
+# a NULL replacement with a cast, a string to replace with a cast
+query ITTT
+SELECT k, replace(s, p, NULL), replace(s, p, NULL::VARCHAR), replace(s, ''::VARCHAR, u) FROM {db}.t WHERE k <= 4 ORDER BY k
+----
+1	NULL	NULL	NULL
+2	NULL	NULL	abc
+3	NULL	NULL	NULL
+4	NULL	NULL	abc
+
+# an error in the string or the string to replace is raised, also for a NULL replacement
+statement error
+SELECT replace(CAST(CAST(s AS INTEGER) AS VARCHAR), p, u) FROM {db}.t WHERE k = 3
+----
+Could not convert string 'abc' to INT32
+
+statement error
+SELECT replace(CAST(CAST(s AS INTEGER) AS VARCHAR), (SELECT p FROM {db}.t WHERE k = 3), u) FROM {db}.t WHERE k = 3
+----
+Could not convert string 'abc' to INT32
+
+statement error
+SELECT replace(CAST(CAST((SELECT s FROM {db}.t WHERE k = 3) AS INTEGER) AS VARCHAR), p, u) FROM {db}.t WHERE k = 3
+----
+Could not convert string 'abc' to INT32
+
+statement error
+SELECT replace(s, CAST(CAST((SELECT s FROM {db}.t WHERE k = 3) AS INTEGER) AS VARCHAR), u) FROM {db}.t WHERE k = 3
+----
+Could not convert string 'abc' to INT32
+
+query III
+SELECT (SELECT count(*) FROM {db}.t WHERE replace(s, '', u) IS NULL), (SELECT count(*) FROM {db}.t WHERE replace(s, p, u) IS NULL), (SELECT count(*) FROM {db}.t WHERE replace(s, '', u) = s)
+----
+5	6	5
+
+# statements that write what replace returns
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO {db}.o SELECT k, replace(s, '', u) FROM {db}.t
+
+query I
+SELECT count(*) FROM {db}.o WHERE r IS NULL
+----
+5
+
+statement ok
+INSERT INTO {db}.c VALUES (1, 'x', ''), (2, 'x', 'b') ON CONFLICT (k) DO UPDATE SET v = replace(c.v, c.p, nullif(excluded.v, 'x'))
+
+query IT
+SELECT k, v FROM {db}.c ORDER BY k
+----
+1	NULL
+2	NULL
+
+statement ok
+UPDATE {db}.t SET k = k + 100 WHERE replace(s, '', u) IS NULL
+
+statement ok
+DELETE FROM {db}.t WHERE replace(s, p, u) IS NOT NULL
+
+query I
+SELECT k FROM {db}.t ORDER BY k
+----
+6
+101
+103
+105
+107
+109
+
+statement ok
+ROLLBACK
+
+endloop
+
+# what is sent to SQLite
+query II
+EXPLAIN SELECT k, replace(s, 'b', u), replace(s, p, 'x'), replace(s, 'b', upper(u)), replace(s, NULL, u) FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.* replace\("s", 'b', "u"\) AS .* replace\("s", "p", 'x'\) AS .* replace\("s", 'b', duckdb_upper\("u"\)\) AS .* replace\("s", NULL, "u"\) AS .*
+
+query II
+EXPLAIN SELECT k, replace(s, '', u) FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.* replace\("s", replace\('', CASE WHEN "u" IS NULL THEN NULL ELSE '' END, ''\), "u"\) AS .*
+
+query II
+EXPLAIN SELECT k, replace(s, p, u), replace(s, p, NULL) FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.* replace\("s", replace\("p", CASE WHEN "u" IS NULL THEN NULL ELSE '' END, ''\), "u"\) AS .* replace\("s", replace\("p", CASE WHEN NULL IS NULL THEN NULL ELSE '' END, ''\), NULL\) AS .*
+
+query II
+EXPLAIN SELECT k, replace(s, p, upper(u)) FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.* replace\("s", replace\("p", CASE WHEN duckdb_upper\("u"\) IS NULL THEN NULL ELSE '' END, ''\), duckdb_upper\("u"\)\) AS .*
+
+query II
+EXPLAIN DELETE FROM s.t WHERE replace(s, p, u) IS NOT NULL
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*DELETE.*replace\("s", replace\("p", CASE WHEN "u" IS NULL THEN NULL ELSE '' END, ''\), "u"\).*
+
+# a view is stored with the inner call, so SQLite returns the same
+statement ok
+CREATE VIEW s.v AS SELECT k, replace(s, ''::VARCHAR, u) AS r, replace(s, p, u || '') AS q FROM s.t
+
+statement ok
+CREATE VIEW s.vn AS SELECT replace(NULL, '', u) AS r FROM s.t QUALIFY row_number() OVER (ORDER BY k) = 1
+
+foreach db l s
+
+query ITT
+SELECT k, r, q FROM {db}.v WHERE k IN (1, 2, 4) ORDER BY k
+----
+1	NULL	NULL
+2	abc	abc
+4	abc	aqc
+
+endloop
+
+query ITT
+SELECT * FROM sqlite_query(l, 'SELECT k, r, q FROM v WHERE k IN (1, 2, 4) ORDER BY k')
+----
+1	NULL	NULL
+2	abc	abc
+4	abc	aqc
+
+query TT
+SELECT r, typeof(r) FROM s.vn
+----
+NULL	VARCHAR
+
+# the replacement is written once and its text is used twice, so a subquery without an alias has one alias
+statement ok
+CREATE VIEW s.va AS SELECT k, replace(s, p, (SELECT unnamed_subquery.u FROM (SELECT 'q' AS u) LIMIT 1)) AS r FROM s.t AS unnamed_subquery
+
+foreach db l s
+
+query IT
+SELECT k, replace(s, p, (SELECT unnamed_subquery.u FROM (SELECT 'q' AS u) LIMIT 1)) FROM {db}.t AS unnamed_subquery WHERE k IN (3, 4) ORDER BY k
+----
+3	aqc
+4	aqc
+
+query IT
+SELECT k, r FROM {db}.va WHERE k IN (3, 4) ORDER BY k
+----
+3	aqc
+4	aqc
+
+endloop
+
+query IT
+SELECT * FROM sqlite_query(l, 'SELECT k, r FROM va WHERE k IN (3, 4) ORDER BY k')
+----
+3	aqc
+4	aqc
+
+# a call with a qualifier and a macro of the same name are written as before
+statement ok
+CREATE VIEW s.vs AS SELECT k, system.replace(s, '', u) AS r FROM s.t
+
+query IT
+SELECT * FROM sqlite_query(l, 'SELECT k, r FROM vs WHERE k <= 2 ORDER BY k')
+----
+1	abc
+2	abc
+
+# the stored text calls no other function that a macro could take
+statement ok
+CREATE TEMP MACRO substr(a, b, c) AS 'X'
+
+statement ok
+CREATE VIEW s.vc AS SELECT k, replace(s, p, u) AS r FROM s.t
+
+query IT
+SELECT k, r FROM l.vc WHERE k IN (1, 4) ORDER BY k
+----
+1	NULL
+4	aqc
+
+statement ok
+CREATE TEMP MACRO "replace"(a, b, c) AS a
+
+statement ok
+CREATE VIEW l.vm AS SELECT k, replace(s, '', u) AS r FROM l.t
+
+foreach db l s
+
+query IT
+SELECT k, r FROM {db}.vm WHERE k <= 2 ORDER BY k
+----
+1	abc
+2	abc
+
+endloop
+
+query II
+EXPLAIN SELECT k, r FROM s.vm ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*replace\("s", '', "u"\) AS "r".*
