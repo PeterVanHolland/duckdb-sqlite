@@ -361,14 +361,15 @@ SELECT k, substr(s, k + 4294967295, 0) FROM {db}.t WHERE k = 1 ORDER BY k
 Substring offset outside of supported range
 
 statement error
-SELECT k, left(s, k + 4294967295) FROM {db}.t WHERE k = 1 ORDER BY k
-----
-Substring length outside of supported range
-
-statement error
 SELECT k, substr(s, 4294967296) FROM {db}.t ORDER BY k
 ----
 Substring offset outside of supported range
+
+# a count of left that is larger than the string returns the whole string
+query II
+SELECT k, hex(left(s, k + 4294967295)) FROM {db}.t WHERE k = 1 ORDER BY k
+----
+1	610062
 
 endloop
 
@@ -525,10 +526,10 @@ SELECT * FROM sqlite_query(s, 'SELECT duckdb_length(''aéb''), duckdb_length(NUL
 ----
 3	NULL	éb	bc	(empty)	aé	(empty)	ébc	ab	ab
 
-statement error
+query I
 SELECT * FROM sqlite_query(s, 'SELECT duckdb_left(''ab'', 4294967296)')
 ----
-Substring length outside of supported range
+ab
 
 statement error
 SELECT * FROM sqlite_query(s, 'SELECT duckdb_substring(''ab'', 4294967296, 0)')
@@ -540,6 +541,12 @@ query IIII
 SELECT * FROM sqlite_query(s, 'SELECT hex(duckdb_substring(v, 1)), hex(duckdb_left(v, 1)), hex(duckdb_right(v, 3)), hex(duckdb_substring(v, 2, 1)) FROM (SELECT CAST(X''806162'' AS TEXT) AS v)')
 ----
 6162	61	6162	62
+
+# a continuation byte behind the ASCII characters of the result is not part of it, as in DuckDB
+query IIIIII
+SELECT * FROM sqlite_query(s, 'SELECT hex(duckdb_left(v, 1)), hex(duckdb_substring(v, 1, 1)), hex(duckdb_left(w, 1)), hex(duckdb_substring(w, 1, 1)), hex(duckdb_right(w, 1)), hex(duckdb_right(w, 2)) FROM (SELECT CAST(X''618062'' AS TEXT) AS v, CAST(X''6180'' AS TEXT) AS w)')
+----
+61	61	61	61	61	61
 
 # a view is stored with the functions of SQLite, and a query on it computes on the whole string
 statement ok
