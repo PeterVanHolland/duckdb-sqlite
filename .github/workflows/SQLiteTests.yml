@@ -113,8 +113,9 @@ jobs:
         # unittest never calls setlocale; the script runs it in a process whose LC_NUMERIC has a decimal comma
         # (de_DE) or a decimal separator of two bytes (ps_AF), and sets SQLITE_NUMERIC_LOCALE so the test that
         # gates on it runs.
-        python3 scripts/numeric_locale.py ./build/release/test/unittest 'test/sql/remote_pushdown/*'
-        python3 scripts/numeric_locale.py --locale ps_AF ./build/release/test/unittest 'test/sql/remote_pushdown/*'
+        # no slow TPC-H test, DuckDB's pragma writes Q11 with the locale's separator, pdet/ducklake_internal#1399
+        python3 scripts/numeric_locale.py ./build/release/test/unittest 'test/sql/remote_pushdown/*.test'
+        python3 scripts/numeric_locale.py --locale ps_AF ./build/release/test/unittest 'test/sql/remote_pushdown/*.test'
 
     - name: Test concurrency (rclone serve http)
       run: |
