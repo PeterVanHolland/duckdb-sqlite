@@ -2477,7 +2477,7 @@ string SQLiteSQLWriter::WriteGlob(const string &str, const string &pattern, stri
 	auto match = SQLiteClassifyGlob(pattern, literal);
 	// SQLite raises an error for a GLOB pattern that is longer than its limit
 	auto start = SQLiteGlobEscape(literal) + "*";
-	auto &db = SQLiteTransaction::Get(context, catalog).GetDB();
+	auto &db = SQLiteTransaction::Get(context, catalog).GetDB(context);
 	bool start_fits = start.size() <= NumericCast<idx_t>(sqlite3_limit(db.db, SQLITE_LIMIT_LIKE_PATTERN_LENGTH, -1));
 	switch (match) {
 	case SQLiteGlobMatch::EXACT:
