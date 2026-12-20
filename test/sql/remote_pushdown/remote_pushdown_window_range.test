@@ -1,0 +1,289 @@
+# name: test/sql/remote_pushdown/remote_pushdown_window_range.test
+# description: RANGE frames with an offset are only pushed down when DuckDB computes their bounds with integers
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_window_range.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_window_range.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE l.a (k INTEGER, e DOUBLE)
+
+statement ok
+INSERT INTO l.a VALUES (1, 0.1), (2, 0.1::DOUBLE + 0.2::DOUBLE)
+
+statement ok
+CREATE TABLE l.b (k INTEGER, e DOUBLE)
+
+statement ok
+INSERT INTO l.b VALUES (1, 10000000000000000.0), (2, 10000000000000002.0), (3, 'inf'), (4, 2.5)
+
+statement ok
+CREATE TABLE l.c (k INTEGER, e DOUBLE)
+
+statement ok
+INSERT INTO l.c VALUES (1, 0.3), (2, 0.1), (3, 0.7), (4, 1.0), (5, 0.9), (6, 0.6)
+
+statement ok
+CREATE TABLE l.i (k INTEGER, g INTEGER, v BIGINT)
+
+statement ok
+INSERT INTO l.i VALUES (1, 1, 9007199254740992), (2, 1, 9007199254740994), (3, 1, NULL), (4, 2, NULL), (5, 2, 5), (6, 2, 7)
+
+# the results are the same with and without remote pushdown
+foreach db l s
+
+# SQLite adds the offset to the key of the other row, DuckDB subtracts it from the key of the current row
+query III
+SELECT k, count(*) OVER w, sum(k) OVER w FROM {db}.a WINDOW w AS (ORDER BY e RANGE BETWEEN 0.2 PRECEDING AND CURRENT ROW) ORDER BY k
+----
+1	1	1
+2	1	2
+
+query II
+SELECT k, count(*) OVER (ORDER BY e RANGE BETWEEN 1.0 PRECEDING AND CURRENT ROW) FROM {db}.b WHERE k <= 2 ORDER BY k
+----
+1	1
+2	2
+
+query II
+SELECT k, count(*) OVER (ORDER BY e RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM {db}.b WHERE k <= 2 ORDER BY k
+----
+1	1
+2	2
+
+query II
+SELECT k, count(*) OVER (ORDER BY e RANGE BETWEEN 0.2 PRECEDING AND CURRENT ROW) FROM {db}.c ORDER BY k
+----
+1	2
+2	1
+3	2
+4	2
+5	2
+6	1
+
+query II
+SELECT k, count(*) OVER (ORDER BY e DESC RANGE BETWEEN CURRENT ROW AND 0.2 FOLLOWING) FROM {db}.c ORDER BY k
+----
+1	2
+2	1
+3	2
+4	2
+5	2
+6	1
+
+# a DOUBLE key with an integer offset at the end of the frame, and a sum
+query II
+SELECT k, count(*) OVER (ORDER BY e DESC RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM {db}.b WHERE k <= 2 ORDER BY k
+----
+1	1
+2	2
+
+query II
+SELECT k, sum(k) OVER (ORDER BY e RANGE BETWEEN 0.2 PRECEDING AND CURRENT ROW) FROM {db}.a ORDER BY k
+----
+1	1
+2	2
+
+# an offset that is not written as a literal
+query II
+SELECT k, count(*) OVER (ORDER BY e RANGE BETWEEN 1e308 PRECEDING AND CURRENT ROW) FROM {db}.b ORDER BY k
+----
+1	2
+2	3
+3	1
+4	1
+
+query II
+SELECT k, count(*) OVER (ORDER BY e RANGE BETWEEN CURRENT ROW AND 1e308 FOLLOWING) FROM {db}.b ORDER BY k
+----
+1	2
+2	1
+3	1
+4	3
+
+# an integer key with an offset that is not an integer
+query II
+SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM {db}.i ORDER BY k
+----
+1	1
+2	1
+3	2
+4	2
+5	1
+6	1
+
+query II
+SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN 1e0 PRECEDING AND CURRENT ROW) FROM {db}.i ORDER BY k
+----
+1	1
+2	2
+3	2
+4	2
+5	1
+6	1
+
+query II
+SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN 1e308 PRECEDING AND CURRENT ROW) FROM {db}.i ORDER BY k
+----
+1	3
+2	4
+3	2
+4	2
+5	1
+6	2
+
+# an integer offset of a type that DuckDB subtracts as a DOUBLE
+query II
+SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN (1::UHUGEINT) PRECEDING AND CURRENT ROW) FROM {db}.i ORDER BY k
+----
+1	1
+2	2
+3	2
+4	2
+5	1
+6	1
+
+# an integer key with an integer offset
+query IIII
+SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN 2 PRECEDING AND CURRENT ROW), count(*) OVER (ORDER BY v DESC NULLS FIRST RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING), sum(k) OVER (PARTITION BY g ORDER BY v RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING) FROM {db}.i ORDER BY k
+----
+1	1	2	3
+2	2	1	2
+3	2	2	3
+4	2	2	4
+5	1	2	11
+6	2	1	6
+
+query II
+SELECT k, count(*) OVER (ORDER BY CAST(k AS INTEGER) RANGE BETWEEN 2::BIGINT PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM {db}.i ORDER BY k
+----
+1	0
+2	1
+3	2
+4	2
+5	2
+6	2
+
+query II
+SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN (1::UBIGINT) PRECEDING AND (2::UTINYINT) FOLLOWING) FROM {db}.i ORDER BY k
+----
+1	2
+2	1
+3	2
+4	2
+5	2
+6	1
+
+# a statement that writes what the frame counts
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM {db}.a WHERE k IN (SELECT k FROM (SELECT k, count(*) OVER (ORDER BY e RANGE BETWEEN 0.2 PRECEDING AND CURRENT ROW) AS n FROM {db}.a) WHERE n = 2)
+
+query I
+SELECT count(*) FROM {db}.a
+----
+2
+
+statement ok
+ROLLBACK
+
+endloop
+
+# the DDL of a view is written as before, DuckDB computes the frame when it reads the view
+statement ok
+CREATE VIEW s.vq AS SELECT k FROM s.a QUALIFY count(*) OVER (ORDER BY e RANGE BETWEEN 0.2 PRECEDING AND CURRENT ROW) = 1
+
+foreach db l s
+
+query I
+SELECT k FROM {db}.vq ORDER BY k
+----
+1
+2
+
+endloop
+
+# RETURNING needs the whole statement in SQLite
+statement error
+DELETE FROM s.a WHERE k IN (SELECT k FROM (SELECT k, count(*) OVER (ORDER BY e RANGE BETWEEN 0.2 PRECEDING AND CURRENT ROW) AS n FROM s.a) WHERE n = 2) RETURNING k
+----
+RETURNING clause not yet supported
+
+# only a frame over integers is sent to SQLite
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM s.i
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*ORDER BY "v" ASC NULLS LAST RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING.*
+
+query II
+EXPLAIN SELECT k, sum(k) OVER (PARTITION BY g ORDER BY v DESC RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE CURRENT ROW) FROM s.i
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE CURRENT ROW.*
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY CAST(k AS INTEGER) RANGE BETWEEN 2::BIGINT PRECEDING AND CURRENT ROW) FROM s.i
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*RANGE BETWEEN 2 PRECEDING AND CURRENT ROW.*
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN (1::UBIGINT) PRECEDING AND (2::UTINYINT) FOLLOWING) FROM s.i
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING.*
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN (1::UHUGEINT) PRECEDING AND CURRENT ROW) FROM s.i
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN (1::HUGEINT) PRECEDING AND CURRENT ROW) FROM s.i
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN 2.0 PRECEDING AND CURRENT ROW) FROM s.i
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY e DESC RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM s.c
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY e RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM s.c
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY e RANGE BETWEEN CURRENT ROW AND 0.2 FOLLOWING) FROM s.c
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM s.i
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY v RANGE BETWEEN CURRENT ROW AND 1e0 FOLLOWING) FROM s.i
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# a frame without an offset and the other frame modes are still sent
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY e RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES), count(*) OVER (ORDER BY e ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), count(*) OVER (ORDER BY e GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM s.c
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*EXCLUDE TIES.*ROWS BETWEEN 1 PRECEDING.*GROUPS BETWEEN 1 PRECEDING.*

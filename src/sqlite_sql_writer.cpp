@@ -3425,6 +3425,19 @@ string SQLiteSQLWriter::WriteWindow(const WindowExpression &window) {
 			if (window.OrderBy().size() != 1 || !SQLiteIsNumericType(RequireType(*window.OrderBy()[0].expression))) {
 				throw SQLitePushdownNotSupported("unsupported RANGE frame");
 			}
+			// DuckDB compares the keys with key - offset and key + offset, SQLite adds the offset to the other key for
+			// some bounds - which can select other rows unless the key and the offsets have integer types of at most
+			// 64 bits. The DDL of a view is written as before, the check applies when DuckDB reads the view
+			for (auto operand :
+			     {window.OrderBy()[0].expression.get(), window.StartExpr().get(), window.EndExpr().get()}) {
+				if (!operand || statement_mode) {
+					continue;
+				}
+				auto type = RequireType(*operand);
+				if (!SQLiteIsIntegerType(type) || GetTypeIdSize(type.InternalType()) > sizeof(int64_t)) {
+					throw SQLitePushdownNotSupported("unsupported RANGE frame");
+				}
+			}
 		}
 		auto write_offset = [&](const unique_ptr<ParsedExpression> &offset) {
 			if (!offset) {
