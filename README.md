@@ -114,6 +114,8 @@ id  name
 
 Many operations on SQLite tables are supported. All these operations directly modify the SQLite database, and the result of subsequent operations can then be read using SQLite.
 
+SQLite cannot store a floating point NaN as a number and would store NULL for it. The extension raises an error when a NaN is bound as a value of an `INSERT`, `UPDATE`, `CREATE TABLE ... AS` or `COPY` into a SQLite table, or as a `DOUBLE` parameter of `sqlite_query`. To store NULL instead, replace the NaN in DuckDB first, e.g. with `nullif(x, 'nan')`.
+
 Below is a list of supported operations.
 
 ###### CREATE TABLE
