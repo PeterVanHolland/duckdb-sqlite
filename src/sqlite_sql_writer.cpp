@@ -59,6 +59,8 @@
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
+#include "utf8proc.hpp"
+#include "utf8proc_wrapper.hpp"
 
 namespace duckdb {
 
@@ -2450,6 +2452,34 @@ bool SQLiteSQLWriter::TryWriteScalarFunction(const FunctionExpression &func, con
 		RequireExtensionFunctions(name);
 		bool upper = name == "upper" || name == "ucase";
 		result = string(upper ? "duckdb_upper(" : "duckdb_lower(") + WriteExpression(arg(0)) + ")";
+		return true;
+	}
+	auto is_plain_function = [&]() {
+		// the DDL of a view can call a macro of this name, or the function with a qualifier or as a method
+		if (func.GetQualifiedName().Path().size() != 1) {
+			return false;
+		}
+		EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, func.GetQualifiedName());
+		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+		return entry && entry->type == CatalogType::SCALAR_FUNCTION_ENTRY;
+	};
+	if ((name == "trim" || name == "ltrim" || name == "rtrim") && children.size() == 1 && is_plain_function()) {
+		// DuckDB removes the space separators of Unicode (category Zs), SQLite only U+0020 without a list of characters
+		require_types(is_string);
+		static const string SPACE_SEPARATORS = [] {
+			string spaces;
+			for (int32_t codepoint = 0; codepoint <= 0x10FFFF; codepoint++) {
+				if (utf8proc_category(codepoint) != UTF8PROC_CATEGORY_ZS) {
+					continue;
+				}
+				int size;
+				char buffer[4];
+				Utf8Proc::CodepointToUtf8(codepoint, size, buffer);
+				spaces.append(buffer, UnsafeNumericCast<idx_t>(size));
+			}
+			return spaces;
+		}();
+		result = name + "(" + WriteExpression(arg(0)) + ", " + WriteConstant(Value(SPACE_SEPARATORS)) + ")";
 		return true;
 	}
 	if (name == "trim" || name == "ltrim" || name == "rtrim" || name == "replace") {

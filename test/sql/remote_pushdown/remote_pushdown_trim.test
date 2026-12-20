@@ -1,0 +1,265 @@
+# name: test/sql/remote_pushdown/remote_pushdown_trim.test
+# description: trim, ltrim and rtrim without a list of characters remove the space separators of Unicode
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_trim.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_trim.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE l.t (k INTEGER, s VARCHAR)
+
+statement ok
+INSERT INTO l.t VALUES (1, chr(160) || 'x' || chr(160)), (2, ' x '), (3, chr(8195) || 'x' || chr(12288)), (4, 'y'), (5, NULL), (6, ''), (7, chr(160) || ' ' || chr(8239)), (8, chr(9) || 'x' || chr(10)), (9, 'a' || chr(160) || 'b'), (10, chr(8203) || chr(160) || 'x')
+
+# every space separator, and characters that are none (tab, line feed, U+180E, U+200B, U+2028, U+FEFF, ...)
+statement ok
+CREATE TABLE l.z (c INTEGER, s VARCHAR, lt VARCHAR, rt VARCHAR)
+
+statement ok
+INSERT INTO l.z SELECT c, chr(c) || chr(c) || 'x' || chr(c), 'x' || chr(c), chr(c) || chr(c) || 'x' FROM (VALUES (32), (160), (5760), (8192), (8193), (8194), (8195), (8196), (8197), (8198), (8199), (8200), (8201), (8202), (8239), (8287), (12288)) v(c)
+
+statement ok
+CREATE TABLE l.n (c INTEGER, s VARCHAR)
+
+statement ok
+INSERT INTO l.n SELECT c, chr(c) || 'x' || chr(c) FROM (VALUES (9), (10), (11), (12), (13), (133), (6158), (8203), (8232), (8233), (65279)) v(c)
+
+# several separators behind a character, a combining character behind and in front of a space, a NUL byte, other characters of four bytes
+statement ok
+CREATE TABLE l.c (k INTEGER, s VARCHAR)
+
+statement ok
+INSERT INTO l.c VALUES (1, 'x' || chr(160) || chr(8195) || ' '), (2, chr(160) || chr(769) || 'x'), (3, 'x ' || chr(769)), (4, chr(160) || 'a' || chr(0) || 'b' || chr(160)), (5, chr(128512) || ' x ' || chr(128512)), (6, chr(12288) || chr(128512) || chr(160))
+
+# the results are the same with and without remote pushdown
+foreach db l s
+
+query ITTT
+SELECT k, hex(trim(s)), hex(ltrim(s)), hex(rtrim(s)) FROM {db}.t ORDER BY k
+----
+1	78	78C2A0	C2A078
+2	78	7820	2078
+3	78	78E38080	E2808378
+4	79	79	79
+5	NULL	NULL	NULL
+6	(empty)	(empty)	(empty)
+7	(empty)	(empty)	(empty)
+8	09780A	09780A	09780A
+9	61C2A062	61C2A062	61C2A062
+10	E2808BC2A078	E2808BC2A078	E2808BC2A078
+
+query ITTT
+SELECT k, hex(trim(s)), hex(ltrim(s)), hex(rtrim(s)) FROM {db}.c ORDER BY k
+----
+1	78	78C2A0E2808320	78
+2	CC8178	CC8178	C2A0CC8178
+3	7820CC81	7820CC81	7820CC81
+4	610062	610062C2A0	C2A0610062
+5	F09F9880207820F09F9880	F09F9880207820F09F9880	F09F9880207820F09F9880
+6	F09F9880	F09F9880C2A0	E38080F09F9880
+
+# an argument that is no column
+query ITTT
+SELECT k, hex(trim(s || s)), hex(rtrim('z' || s)), hex(ltrim(s || 'z')) FROM {db}.t WHERE k <= 3 ORDER BY k
+----
+1	78C2A0C2A078	7AC2A078	78C2A07A
+2	78202078	7A2078	78207A
+3	78E38080E2808378	7AE2808378	78E380807A
+
+query I
+SELECT count(*) FROM {db}.z WHERE trim(s) = 'x' AND ltrim(s) = lt AND rtrim(s) = rt
+----
+17
+
+query I
+SELECT count(*) FROM {db}.n WHERE trim(s) = s AND ltrim(s) = s AND rtrim(s) = s
+----
+11
+
+# with a list of characters only these are removed
+query ITTT
+SELECT k, hex(trim(s, 'x' || chr(160))), hex(ltrim(s, ' ')), hex(rtrim(s, chr(12288) || 'y')) FROM {db}.t ORDER BY k
+----
+1	(empty)	C2A078C2A0	C2A078C2A0
+2	207820	7820	207820
+3	E2808378E38080	E2808378E38080	E2808378
+4	79	79	(empty)
+5	NULL	NULL	NULL
+6	(empty)	(empty)	(empty)
+7	20E280AF	C2A020E280AF	C2A020E280AF
+8	09780A	09780A	09780A
+9	61C2A062	61C2A062	61C2A062
+10	E2808B	E2808BC2A078	E2808BC2A078
+
+query I
+SELECT k FROM {db}.t WHERE trim(s) = 'x' ORDER BY k
+----
+1
+2
+3
+
+# statements that write what trim selects
+statement ok
+BEGIN
+
+statement ok
+UPDATE {db}.t SET k = k + 10 WHERE trim(s) = 'x'
+
+statement ok
+DELETE FROM {db}.t WHERE trim(s) <> 'x'
+
+query I
+SELECT k FROM {db}.t ORDER BY k
+----
+5
+11
+12
+13
+
+statement ok
+ROLLBACK
+
+endloop
+
+# the functions are sent to SQLite with the characters
+query II
+EXPLAIN SELECT k, trim(s), ltrim(s), rtrim(s) FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.* trim\("s", '.*'\).* ltrim\("s", '.*'\).* rtrim\("s", '.*'\).*
+
+query II
+EXPLAIN SELECT k, trim(s, 'x') FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.* trim\("s", 'x'\).*
+
+query II
+EXPLAIN UPDATE s.t SET k = k + 10 WHERE trim(s) = 'x'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*UPDATE.*\(trim\("s", '.*'\).*
+
+query II
+EXPLAIN DELETE FROM s.t WHERE trim(s) <> 'x'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*DELETE.*\(trim\("s", '.*'\).*
+
+# a view is stored with the characters, so SQLite returns the same
+statement ok
+CREATE VIEW s.v AS SELECT k, trim(s) AS t, ltrim(s) AS lt, rtrim(s) AS rt FROM s.t
+
+statement ok
+CREATE VIEW s.vq AS SELECT k FROM s.t QUALIFY count(*) OVER (PARTITION BY trim(s)) = 3
+
+foreach db l s
+
+query ITTT
+SELECT k, hex(t), hex(lt), hex(rt) FROM {db}.v WHERE k IN (1, 3) ORDER BY k
+----
+1	78	78C2A0	C2A078
+3	78	78E38080	E2808378
+
+query I
+SELECT k FROM {db}.vq ORDER BY k
+----
+1
+2
+3
+
+endloop
+
+query ITTT
+SELECT * FROM sqlite_query(l, 'SELECT k, hex(t), hex(lt), hex(rt) FROM v WHERE k IN (1, 3) ORDER BY k')
+----
+1	78	78C2A0	C2A078
+3	78	78E38080	E2808378
+
+query I
+SELECT * FROM sqlite_query(l, 'SELECT k FROM vq ORDER BY k')
+----
+1
+2
+3
+
+# a call with a qualifier or as a method is stored as before
+statement ok
+CREATE VIEW s.vs AS SELECT k, system.trim(s) AS t FROM s.t
+
+foreach db l s
+
+query IT
+SELECT k, hex(t) FROM {db}.vs WHERE k IN (1, 3) ORDER BY k
+----
+1	78
+3	78
+
+endloop
+
+statement ok
+CREATE TABLE l.d (k INTEGER, v VARCHAR, chars VARCHAR)
+
+statement ok
+INSERT INTO l.d VALUES (1, 'y', chr(160) || 'x' || chr(160))
+
+statement ok
+CREATE VIEW s.vd AS SELECT k FROM s.d WHERE v.trim(chars) = 'x'
+
+query I
+SELECT * FROM sqlite_query(l, 'SELECT count(*) FROM vd')
+----
+0
+
+# a macro of the same name is written as before
+statement ok
+CREATE TEMP MACRO "trim"(x) AS ltrim(rtrim(x, ' '), ' ')
+
+statement ok
+CREATE TABLE l.m (v VARCHAR)
+
+statement ok
+INSERT INTO l.m VALUES (' ' || chr(160) || 'x' || chr(160) || ' ')
+
+statement ok
+CREATE VIEW l.vm AS SELECT trim(v) AS t FROM l.m
+
+foreach db l s
+
+query T
+SELECT hex(t) FROM {db}.vm
+----
+C2A078C2A0
+
+endloop
+
+query II
+EXPLAIN SELECT hex(t) FROM s.vm
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*trim\("v"\).*
+
+statement ok
+CREATE VIEW s.vmq AS SELECT v FROM s.m QUALIFY count(*) OVER (PARTITION BY trim(v)) = 1
+
+query T
+SELECT hex(v) FROM s.vmq
+----
+20C2A078C2A020
+
+statement ok
+CREATE VIEW s.vb AS SELECT system.main.trim(v) AS t FROM s.m
+
+foreach db l s
+
+query T
+SELECT hex(t) FROM {db}.vb
+----
+C2A078C2A0
+
+endloop
