@@ -1366,6 +1366,17 @@ static bool SQLiteInSubstringRange(int64_t value) {
 	return value >= 0 && value <= int64_t(NumericLimits<uint32_t>::Maximum());
 }
 
+//! DuckDB slices the bytes of a substring when the bytes up to its end are ASCII
+static bool SQLiteSetAsciiSubstring(sqlite3_context *context, const char *data, idx_t size, idx_t start, idx_t count) {
+	start = MinValue<idx_t>(size, start);
+	auto end = MinValue<idx_t>(size, start + count);
+	if (!IsAscii(data, end)) {
+		return false;
+	}
+	SQLiteSetText(context, data + start, end - start);
+	return true;
+}
+
 //! duckdb_substring(string, offset[, length])
 static void SQLiteSubstringFunction(sqlite3_context *context, int argc, sqlite3_value **argv) {
 	if (SQLiteHasNull(argc, argv)) {
@@ -1379,7 +1390,11 @@ static void SQLiteSubstringFunction(sqlite3_context *context, int argc, sqlite3_
 		if (data && offset >= 1 && SQLiteInSubstringRange(offset) && SQLiteInSubstringRange(length)) {
 			// the characters from the offset on, without a copy of the string
 			auto size = NumericCast<idx_t>(sqlite3_value_bytes(argv[0]));
-			auto start = SQLiteCharacterPosition(data, size, 0, NumericCast<idx_t>(offset - 1));
+			auto first = NumericCast<idx_t>(offset - 1);
+			if (SQLiteSetAsciiSubstring(context, data, size, first, NumericCast<idx_t>(length))) {
+				return;
+			}
+			auto start = SQLiteCharacterPosition(data, size, 0, first);
 			auto end = SQLiteCharacterPosition(data, size, start, NumericCast<idx_t>(length));
 			SQLiteSetText(context, data + start, end - start);
 			return;
@@ -1402,6 +1417,18 @@ static void SQLiteLeftRightFunction(sqlite3_context *context, int argc, sqlite3_
 		if (data && pos >= 0) {
 			// the first or last characters, without a copy of the string
 			auto size = NumericCast<idx_t>(sqlite3_value_bytes(argv[0]));
+			idx_t first = 0;
+			auto count = NumericCast<idx_t>(pos);
+			if (!LEFT) {
+				// right counts from the last character of the string
+				string_t text(data, NumericCast<uint32_t>(size));
+				auto characters = NumericCast<idx_t>(Length<string_t, int64_t>(text));
+				count = MinValue<idx_t>(characters, count);
+				first = characters - count;
+			}
+			if (SQLiteSetAsciiSubstring(context, data, size, first, count)) {
+				return;
+			}
 			idx_t start = 0;
 			idx_t end = size;
 			if (!LEFT) {

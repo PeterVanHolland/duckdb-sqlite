@@ -542,6 +542,12 @@ SELECT * FROM sqlite_query(s, 'SELECT hex(duckdb_substring(v, 1)), hex(duckdb_le
 ----
 6162	61	6162	62
 
+# a continuation byte behind the ASCII characters of the result is not part of it, as in DuckDB
+query IIIIII
+SELECT * FROM sqlite_query(s, 'SELECT hex(duckdb_left(v, 1)), hex(duckdb_substring(v, 1, 1)), hex(duckdb_left(w, 1)), hex(duckdb_substring(w, 1, 1)), hex(duckdb_right(w, 1)), hex(duckdb_right(w, 2)) FROM (SELECT CAST(X''618062'' AS TEXT) AS v, CAST(X''6180'' AS TEXT) AS w)')
+----
+61	61	61	61	61	61
+
 # a view is stored with the functions of SQLite, and a query on it computes on the whole string
 statement ok
 CREATE VIEW s.v AS SELECT k, length(s) AS n, s LIKE '%b' AS m, substr(s, 2) AS r, ascii(s) AS a, starts_with(s, u) AS p, ends_with(s, u) AS e, concat_ws('-', s, u) AS c FROM s.t
