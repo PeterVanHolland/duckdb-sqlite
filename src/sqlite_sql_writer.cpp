@@ -2482,13 +2482,30 @@ bool SQLiteSQLWriter::TryWriteScalarFunction(const FunctionExpression &func, con
 		result = name + "(" + WriteExpression(arg(0)) + ", " + WriteConstant(Value(SPACE_SEPARATORS)) + ")";
 		return true;
 	}
+	bool null_for_null_replacement = false;
+	if (name == "replace" && children.size() == 3 && is_plain_function()) {
+		// SQLite returns the string when the string to replace is empty, DuckDB NULL when the replacement is NULL
+		require_types(is_string);
+		Value pattern;
+		Value replacement;
+		bool can_be_empty = !SQLiteCapabilities::TryGetConstantValue(arg(1), pattern) ||
+		                    (!pattern.IsNull() && StringValue::Get(pattern).empty());
+		bool can_be_null = !SQLiteCapabilities::TryGetConstantValue(arg(2), replacement) || replacement.IsNull();
+		null_for_null_replacement = can_be_empty && can_be_null;
+	}
 	if (name == "trim" || name == "ltrim" || name == "rtrim" || name == "replace") {
 		require_types(is_string);
 		result = name + "(";
+		vector<string> arguments;
 		for (idx_t i = 0; i < children.size(); i++) {
-			result += (i > 0 ? ", " : "") + WriteExpression(arg(i));
+			arguments.push_back(WriteExpression(arg(i)));
 		}
-		result += ")";
+		if (null_for_null_replacement) {
+			// the result is NULL for a NULL string to replace: an inner call makes it NULL for a NULL replacement
+			arguments[1] =
+			    "replace(" + arguments[1] + ", CASE WHEN " + arguments[2] + " IS NULL THEN NULL ELSE '' END, '')";
+		}
+		result += StringUtil::Join(arguments, ", ") + ")";
 		return true;
 	}
 	if (name == "instr" || name == "strpos" || name == "position") {

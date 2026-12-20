@@ -237,6 +237,7 @@ The translation takes the differences between DuckDB and SQLite into account, fo
 
 * Views of the database are read with their query, like DuckDB reads them.
 * `trim`, `ltrim` and `rtrim` without a list of characters remove the space separators of Unicode like DuckDB (SQLite only removes U+0020): they are written with a list of these characters, which the generated SQL contains literally - most of them are invisible.
+* `replace` returns NULL for a NULL replacement like DuckDB, also when the string to replace is empty (SQLite returns the string then): where both can be the case, the string to replace is written as a second call of `replace` that makes it NULL for a NULL replacement.
 * Columns are read the way the table scan reads them: `DATE` / `TIMESTAMP` columns can contain ISO strings and unix timestamps, untyped columns are read as `BLOB`, columns with a collation (e.g. `COLLATE NOCASE`) are compared byte-wise like DuckDB compares strings, and with `sqlite_all_varchar` all columns are read as `VARCHAR`.
 * SQLite's `LIKE` is case insensitive - `LIKE` with a constant pattern is translated to `GLOB`.
 * `a / b` is a floating point division, `NULLS LAST` is the default order, a scalar subquery that returns more than one row raises an error, ...
