@@ -1,0 +1,192 @@
+# name: test/sql/remote_pushdown/remote_pushdown_invalid_utf8.test
+# description: The functions of the remote pushdown that read the characters of a text raise an error for invalid UTF-8
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_invalid_utf8.db' AS s (TYPE SQLITE)
+
+# SQLite stores a text that is not valid UTF-8: a byte that starts no character (row 2), an overlong '/' (row 3) and
+# a text of 100 bytes (row 5)
+statement ok
+FROM sqlite_query(s, 'CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT, p TEXT)')
+
+statement ok
+FROM sqlite_query(s, 'INSERT INTO t VALUES (1, ''ok'', ''o%''), (2, CAST(x''ff61'' AS TEXT), ''_a''), (3, CAST(x''41c0af'' AS TEXT), ''%''), (4, ''Köln'', ''K_ln''), (5, CAST(x''ff'' || CAST(printf(''%.99c'', ''a'') AS BLOB) AS TEXT), ''%'')')
+
+# the conversion of the case does not decode the overlong bytes to a '/'
+statement error
+SELECT k, hex(upper(v)), hex(lower(v)) FROM s.t WHERE k = 3 ORDER BY k
+----
+Invalid unicode: the text "A\xC0\xAF" is not valid UTF-8
+
+statement error
+SELECT k, hex(lower(v)) FROM s.t WHERE k = 3 ORDER BY k
+----
+Invalid unicode: the text "A\xC0\xAF" is not valid UTF-8
+
+statement error
+SELECT k, hex(upper(v)) FROM s.t WHERE k = 2 ORDER BY k
+----
+Invalid unicode: the text "\xFFa" is not valid UTF-8
+
+# the message shows the first 64 bytes of a long text
+statement error
+SELECT k, hex(upper(v)) FROM s.t WHERE k = 5 ORDER BY k
+----
+<REGEX>:.*the text "\\xFFa{63}"\.\.\. is not valid UTF-8.*
+
+statement error
+UPDATE s.t SET v = upper(v) WHERE k = 3
+----
+Invalid unicode: the text "A\xC0\xAF" is not valid UTF-8
+
+query I
+FROM sqlite_query(s, 'SELECT hex(v) FROM t WHERE k = 3')
+----
+41C0AF
+
+# ILIKE converts the case, lpad, rpad and reverse read the characters: the text and the padding are checked
+statement error
+SELECT count(*) FROM s.t WHERE v ILIKE 'a_' AND k = 3
+----
+Invalid unicode: the text "A\xC0\xAF" is not valid UTF-8
+
+statement error
+SELECT count(*) FROM s.t WHERE 'a/' ILIKE v AND k = 3
+----
+Invalid unicode: the text "A\xC0\xAF" is not valid UTF-8
+
+statement error
+SELECT k, hex(lpad(v, 4, 'x')) FROM s.t WHERE k = 2 ORDER BY k
+----
+Invalid unicode: the text "\xFFa" is not valid UTF-8
+
+statement error
+SELECT k, hex(rpad(v, 4, 'x')) FROM s.t WHERE k = 3 ORDER BY k
+----
+Invalid unicode: the text "A\xC0\xAF" is not valid UTF-8
+
+statement error
+SELECT k, hex(lpad('x', 4, v)) FROM s.t WHERE k = 2 ORDER BY k
+----
+Invalid unicode: the text "\xFFa" is not valid UTF-8
+
+statement error
+SELECT k, hex(reverse(v)) FROM s.t WHERE k = 3 ORDER BY k
+----
+Invalid unicode: the text "A\xC0\xAF" is not valid UTF-8
+
+# every kind of invalid UTF-8: a character that ends early (rows 1, 2 and 6), a byte that only continues a character,
+# a surrogate, a value above U+10FFFF
+statement ok
+FROM sqlite_query(s, 'CREATE TABLE kinds(k INTEGER PRIMARY KEY, v TEXT)')
+
+statement ok
+FROM sqlite_query(s, 'INSERT INTO kinds VALUES (1, CAST(x''61c3'' AS TEXT)), (2, CAST(x''e282'' AS TEXT)), (3, CAST(x''80'' AS TEXT)), (4, CAST(x''eda080'' AS TEXT)), (5, CAST(x''f4908080'' AS TEXT)), (6, CAST(x''f0'' AS TEXT)), (7, ''a'' || char(128512) || char(65535) || char(1114111))')
+
+loop k 1 7
+
+statement error
+SELECT k, hex(upper(v)) FROM s.kinds WHERE k = ${k} ORDER BY k
+----
+is not valid UTF-8
+
+statement error
+SELECT k, hex(reverse(v)) FROM s.kinds WHERE k = ${k} ORDER BY k
+----
+is not valid UTF-8
+
+endloop
+
+# characters of four bytes and the last code points are valid
+query IIII
+SELECT k, hex(upper(v)), hex(lower(v)), hex(reverse(v)) FROM s.kinds WHERE k = 7 ORDER BY k
+----
+7	41F09F9880EFBFBFF48FBFBF	61F09F9880EFBFBFF48FBFBF	F48FBFBFEFBFBFF09F988061
+
+query I
+SELECT count(*) FROM s.kinds WHERE k = 7 AND v ILIKE 'A___'
+----
+1
+
+# a GLOB that reads a character raises the error of DuckDB as an error of SQLite: the exception does not leave the
+# function, which left the connection locked. The connection can be used afterwards
+query II
+EXPLAIN SELECT count(*) FROM s.t WHERE v GLOB '?a'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_glob.*
+
+loop i 0 5
+
+statement error
+SELECT count(*) FROM s.t WHERE v GLOB '?a'
+----
+Invalid Error: Invalid Input Error: invalid lead byte
+
+query I
+SELECT count(*) FROM s.t
+----
+5
+
+endloop
+
+statement error
+DELETE FROM s.t WHERE v GLOB '?a'
+----
+Failed to execute query: Invalid Input Error: invalid lead byte
+
+query I
+FROM sqlite_query(s, 'SELECT count(*) FROM t')
+----
+5
+
+# the functions that compare bytes are not changed: a LIKE with a pattern that is no constant, a GLOB over the
+# overlong bytes
+query II
+EXPLAIN SELECT count(*) FROM s.t WHERE v LIKE p
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_like.*
+
+query I
+SELECT count(*) FROM s.t WHERE v LIKE p
+----
+5
+
+query II
+EXPLAIN SELECT count(*) FROM s.t WHERE v GLOB 'A?' AND k = 3
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_glob.*
+
+query I
+SELECT count(*) FROM s.t WHERE v GLOB 'A?' AND k = 3
+----
+1
+
+# valid text
+query IIIIII
+SELECT k, upper(v), lower(v), reverse(v), lpad(v, 5, 'ä'), rpad(v, 5, 'ä') FROM s.t WHERE k IN (1, 4) ORDER BY k
+----
+1	OK	ok	ko	äääok	okäää
+4	KÖLN	köln	nlöK	äKöln	Kölnä
+
+query I
+SELECT count(*) FROM s.t WHERE k IN (1, 4) AND v ILIKE 'k_LN'
+----
+1
+
+query I
+SELECT count(*) FROM s.t WHERE k IN (1, 4) AND v GLOB 'K?ln'
+----
+1
+
+query II
+EXPLAIN SELECT k, upper(v), lower(v), reverse(v), lpad(v, 5, 'ä'), rpad(v, 5, 'ä') FROM s.t WHERE k IN (1, 4) ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_upper.*duckdb_lower.*duckdb_reverse.*duckdb_lpad.*duckdb_rpad.*
