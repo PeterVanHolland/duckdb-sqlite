@@ -436,7 +436,11 @@ static bool SQLiteSupportsQuery(SQLiteCatalog &catalog, QueryNode &node) {
 	return result;
 }
 
-string SQLiteSQLWriter::WriteViewRef(const BaseTableRef &ref, ViewCatalogEntry &view) {
+const TableRef &SQLiteSQLWriter::GetViewRef(const BaseTableRef &ref, ViewCatalogEntry &view) {
+	auto entry = view_refs.find(&ref);
+	if (entry != view_refs.end()) {
+		return entry->second.get();
+	}
 	// the view is replaced with its query, which DuckDB binds the same way
 	auto query = unique_ptr_cast<SQLStatement, SelectStatement>(view.GetQuery().Copy());
 	if (!SQLiteSupportsQuery(catalog, *query->node) ||
@@ -450,19 +454,15 @@ string SQLiteSQLWriter::WriteViewRef(const BaseTableRef &ref, ViewCatalogEntry &
 	subquery->alias = ref.alias.empty() ? view.name : ref.alias;
 	subquery->column_name_alias = ref.column_name_alias.empty() ? view.aliases : ref.column_name_alias;
 	owned_refs.push_back(std::move(subquery));
-	return WriteTableRef(*owned_refs.back());
+	return view_refs.emplace(&ref, *owned_refs.back()).first->second.get();
+}
+
+string SQLiteSQLWriter::WriteViewRef(const BaseTableRef &ref, ViewCatalogEntry &view) {
+	return WriteTableRef(GetViewRef(ref, view));
 }
 
 bool SQLiteSQLWriter::IsCTEReference(const BaseTableRef &ref) {
-	if (ref.GetQualifiedName().Path().size() > 1) {
-		return false;
-	}
-	for (auto &scope : cte_scopes) {
-		if (scope.get().map.find(ref.Table()) != scope.get().map.end()) {
-			return true;
-		}
-	}
-	return false;
+	return ref.GetQualifiedName().Path().size() <= 1 && FindCTE(ref);
 }
 
 void SQLiteSQLWriter::CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables,
@@ -829,16 +829,20 @@ vector<LogicalType> SQLiteSQLWriter::InferQueryTypesCached(const QueryNode &node
 	return entry->second.first;
 }
 
-vector<LogicalType> SQLiteSQLWriter::InferCTETypes(const BaseTableRef &ref, vector<string> &names) {
+optional_ptr<const CommonTableExpressionInfo> SQLiteSQLWriter::FindCTE(const BaseTableRef &ref) {
 	// the innermost CTE of the name
-	optional_ptr<const CommonTableExpressionInfo> cte;
-	for (idx_t i = cte_scopes.size(); i > 0 && !cte; i--) {
+	for (idx_t i = cte_scopes.size(); i > 0; i--) {
 		auto &map = cte_scopes[i - 1].get().map;
 		auto entry = map.find(ref.Table());
 		if (entry != map.end()) {
-			cte = entry->second.get();
+			return entry->second.get();
 		}
 	}
+	return nullptr;
+}
+
+vector<LogicalType> SQLiteSQLWriter::InferCTETypes(const BaseTableRef &ref, vector<string> &names) {
+	auto cte = FindCTE(ref);
 	if (!cte) {
 		return vector<LogicalType>();
 	}
@@ -1653,7 +1657,7 @@ string SQLiteSQLWriter::WriteCondition(const ParsedExpression &expr) {
 	return WriteCast(expr, LogicalType::BOOLEAN, false);
 }
 
-//! The terms of a condition - the expressions that AND, OR and NOT connect
+//! The terms of a condition, which are the expressions that AND, OR, NOT and casts to BOOLEAN connect
 static void SQLiteCollectTerms(const ParsedExpression &expr, vector<reference<const ParsedExpression>> &terms) {
 	if (expr.GetExpressionClass() == ExpressionClass::CONJUNCTION) {
 		for (auto &child : expr.Cast<ConjunctionExpression>().GetChildren()) {
@@ -1661,18 +1665,25 @@ static void SQLiteCollectTerms(const ParsedExpression &expr, vector<reference<co
 		}
 	} else if (expr.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
 		SQLiteCollectTerms(*expr.Cast<OperatorExpression>().GetChildren()[0], terms);
+	} else if (expr.GetExpressionClass() == ExpressionClass::CAST && !expr.Cast<CastExpression>().IsTryCast() &&
+	           SQLiteCapabilities::ResolveType(expr.Cast<CastExpression>().TargetType()).id() ==
+	               LogicalTypeId::BOOLEAN) {
+		SQLiteCollectTerms(expr.Cast<CastExpression>().Child(), terms);
 	} else {
 		terms.push_back(expr);
 	}
 }
 
-string SQLiteSQLWriter::WriteFilter(const ParsedExpression &expr) {
+string SQLiteSQLWriter::WriteFilter(const ParsedExpression &expr, bool condition) {
 	vector<reference<const ParsedExpression>> terms;
 	SQLiteCollectTerms(expr, terms);
 	for (auto &term : terms) {
 		filter_terms.insert(&term.get());
 	}
-	auto result = WriteCondition(expr);
+	auto in_filter_entry = filter_entry;
+	filter_entry = !condition;
+	auto result = condition ? WriteCondition(expr) : WriteExpression(expr);
+	filter_entry = in_filter_entry;
 	for (auto &term : terms) {
 		filter_terms.erase(&term.get());
 	}
@@ -2355,6 +2366,7 @@ static bool SQLiteLikeToGlob(const string &pattern, bool has_escape, char escape
 
 string SQLiteSQLWriter::WriteLike(const string &name, const vector<FunctionArgument> &children) {
 	bool filter_term = like_is_filter_term;
+	bool in_filter_entry = filter_entry;
 	bool negated = StringUtil::StartsWith(name, "!") || StringUtil::StartsWith(name, "not_");
 	bool case_insensitive = name == "~~*" || name == "!~~*" || name == "ilike_escape" || name == "not_ilike_escape";
 	bool glob = name == "~~~" || name == "glob";
@@ -2400,10 +2412,12 @@ string SQLiteSQLWriter::WriteLike(const string &name, const vector<FunctionArgum
 		result += ")";
 		if (filter_term && !prefix.empty() &&
 		    children[0].GetExpression().GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-			// SQLite can search an index of the column for the start of the pattern, also through a view or a
-			// subquery, and can skip the function when the GLOB is false - in a select list it evaluates both, and
-			// another expression than a column would be written twice
-			result = "(" + prefix + " AND " + result + ")";
+			// SQLite can search an index of the column for the start of the pattern and skips the function when
+			// the GLOB is false, a computed column would be evaluated twice
+			auto source = FindColumnSource(children[0].GetExpression().Cast<ColumnRefExpression>());
+			if (in_filter_entry ? source == SQLiteColumnSource::TABLE : source != SQLiteColumnSource::EXPRESSION) {
+				result = "(" + prefix + " AND " + result + ")";
+			}
 		}
 	}
 	return negated ? "(NOT " + result + ")" : result;
@@ -4030,6 +4044,212 @@ static string SQLiteSelectEntryName(const ParsedExpression &expr) {
 	return expr.ToString();
 }
 
+//! The column beneath an expression, also beneath casts
+static optional_ptr<const ColumnRefExpression> SQLitePassedColumn(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return expr.Cast<ColumnRefExpression>();
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::CAST && !expr.Cast<CastExpression>().IsTryCast()) {
+		return SQLitePassedColumn(expr.Cast<CastExpression>().Child());
+	}
+	return nullptr;
+}
+
+optional_ptr<const ParsedExpression> SQLiteSQLWriter::FindColumnEntry(const TableRef &ref,
+                                                                      const ColumnRefExpression &column_ref,
+                                                                      optional_ptr<const TableRef> &from,
+                                                                      SQLiteColumnSource &source) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		if (!join.using_columns.empty() || join.ref_type == JoinRefType::NATURAL) {
+			// the kind of the join decides which side a column of both sides is read from
+			return nullptr;
+		}
+		auto result = FindColumnEntry(*join.left, column_ref, from, source);
+		if (result || source != SQLiteColumnSource::UNKNOWN) {
+			return result;
+		}
+		return FindColumnEntry(*join.right, column_ref, from, source);
+	}
+	reference<const TableRef> relation = ref;
+	vector<Identifier> bindings;
+	SQLiteGetBindings(ref, bindings);
+	optional_ptr<const QueryNode> query;
+	// a CTE names its columns, a reference to it renames them once more
+	optional_ptr<const CommonTableExpressionInfo> cte;
+	optional_ptr<SQLiteTableEntry> table;
+	bool traceable = true;
+	if (ref.type == TableReferenceType::BASE_TABLE) {
+		auto &base = ref.Cast<BaseTableRef>();
+		if (IsCTEReference(base)) {
+			cte = FindCTE(base);
+			query = cte->query_node.get();
+			// a CTE of a query further out reads the CTEs that it sees there
+			auto &innermost = cte_scopes.back().get().map;
+			traceable = innermost.find(base.Table()) != innermost.end();
+		} else {
+			table = LookupTable(base);
+			auto view = LookupView(base);
+			if (!table && view) {
+				relation = GetViewRef(base, *view);
+			}
+		}
+	}
+	if (relation.get().type == TableReferenceType::SUBQUERY) {
+		query = relation.get().Cast<SubqueryRef>().subquery->node.get();
+	}
+	auto &names = column_ref.ColumnNames();
+	if (names.size() > 1 && (bindings.empty() || names[names.size() - 2] != bindings[0])) {
+		return nullptr;
+	}
+	auto &aliases = relation.get().column_name_alias;
+	if (table && aliases.empty() && table->ColumnExists(column_ref.GetColumnName())) {
+		source = SQLiteColumnSource::TABLE;
+	}
+	if (!query || query->type != QueryNodeType::SELECT_NODE) {
+		return nullptr;
+	}
+	auto &select = query->Cast<SelectNode>();
+	// SQLite computes such a query on its own
+	bool computed_apart = (cte && cte->materialized == CTEMaterialize::CTE_MATERIALIZE_ALWAYS) ||
+	                      !select.groups.grouping_sets.empty() || select.qualify;
+	for (auto &modifier : select.modifiers) {
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			computed_apart = true;
+			continue;
+		}
+		for (auto &order : modifier->Cast<OrderModifier>().orders) {
+			computed_apart = computed_apart || SQLiteContainsAggregateOrWindow(*order.expression);
+		}
+	}
+	optional_ptr<const ParsedExpression> entry;
+	for (idx_t i = 0; i < select.select_list.size(); i++) {
+		auto &expr = *select.select_list[i];
+		if (expr.GetExpressionClass() == ExpressionClass::STAR) {
+			// the positions of the columns behind a star are not known
+			return nullptr;
+		}
+		computed_apart = computed_apart || SQLiteContainsAggregateOrWindow(expr);
+		auto name = i < aliases.size()               ? aliases[i].GetIdentifierName()
+		            : cte && i < cte->aliases.size() ? cte->aliases[i].GetIdentifierName()
+		                                             : SQLiteSelectEntryName(expr);
+		if (!entry && StringUtil::CIEquals(name, column_ref.GetColumnName().GetIdentifierName())) {
+			entry = expr;
+		}
+	}
+	if (computed_apart) {
+		return nullptr;
+	}
+	if (entry && traceable && select.cte_map.map.empty()) {
+		// the CTEs of the query itself are not in scope here
+		from = select.from_table.get();
+	}
+	return entry;
+}
+
+bool SQLiteSQLWriter::HasExpressionIndex(const TableRef &ref) {
+	switch (ref.type) {
+	case TableReferenceType::JOIN: {
+		auto &join = ref.Cast<JoinRef>();
+		return HasExpressionIndex(*join.left) || HasExpressionIndex(*join.right);
+	}
+	case TableReferenceType::SUBQUERY: {
+		auto &query = *ref.Cast<SubqueryRef>().subquery->node;
+		if (query.type != QueryNodeType::SELECT_NODE || !query.cte_map.map.empty()) {
+			// the CTEs of the query itself are not in scope here
+			return true;
+		}
+		auto &from = query.Cast<SelectNode>().from_table;
+		return from && HasExpressionIndex(*from);
+	}
+	case TableReferenceType::BASE_TABLE: {
+		auto &base = ref.Cast<BaseTableRef>();
+		if (IsCTEReference(base)) {
+			return true;
+		}
+		auto table = LookupTable(base);
+		auto view = LookupView(base);
+		if (table) {
+			return table->HasExpressionIndex(context);
+		}
+		return !view || HasExpressionIndex(GetViewRef(base, *view));
+	}
+	default:
+		return false;
+	}
+}
+
+SQLiteColumnSource SQLiteSQLWriter::FindColumnEntries(const TableRef &ref, const ColumnRefExpression &column_ref,
+                                                      vector<reference<const ParsedExpression>> &entries) {
+	auto source = SQLiteColumnSource::UNKNOWN;
+	optional_ptr<const TableRef> from = ref;
+	reference<const ColumnRefExpression> column = column_ref;
+	// a cast between the column and the table can be a conversion
+	bool converted = false;
+	while (from) {
+		auto &relation = *from;
+		from = nullptr;
+		auto entry = FindColumnEntry(relation, column, from, source);
+		if (!entry) {
+			break;
+		}
+		for (auto &known : entries) {
+			if (&known.get() == entry.get()) {
+				// a CTE of the name of the table that it reads leads back to itself
+				return SQLiteColumnSource::UNKNOWN;
+			}
+		}
+		entries.push_back(*entry);
+		auto passed = SQLitePassedColumn(*entry);
+		if (!passed) {
+			// SQLite can search an index on the expression for the start of a pattern
+			return from && !HasExpressionIndex(*from) ? SQLiteColumnSource::EXPRESSION : SQLiteColumnSource::UNKNOWN;
+		}
+		converted = converted || entry->GetExpressionClass() != ExpressionClass::COLUMN_REF;
+		column = *passed;
+	}
+	return converted ? SQLiteColumnSource::UNKNOWN : source;
+}
+
+SQLiteColumnSource SQLiteSQLWriter::FindColumnSource(const ColumnRefExpression &column_ref) {
+	if (table_scopes.empty()) {
+		return SQLiteColumnSource::UNKNOWN;
+	}
+	for (auto &table_ref : table_scopes.back()) {
+		vector<reference<const ParsedExpression>> entries;
+		auto source =
+		    table_ref.get() ? FindColumnEntries(*table_ref.get(), column_ref, entries) : SQLiteColumnSource::UNKNOWN;
+		if (source != SQLiteColumnSource::UNKNOWN) {
+			return source;
+		}
+	}
+	return SQLiteColumnSource::UNKNOWN;
+}
+
+void SQLiteSQLWriter::MarkFilterEntries(const SelectNode &node, vector<reference<const ParsedExpression>> &marked) {
+	vector<reference<const ParsedExpression>> terms;
+	if (node.where_clause) {
+		SQLiteCollectTerms(*node.where_clause, terms);
+	}
+	for (auto &entry : node.select_list) {
+		if (filter_entries.count(entry.get()) > 0) {
+			SQLiteCollectTerms(*entry, terms);
+		}
+	}
+	for (auto &term : terms) {
+		if (!node.from_table || term.get().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			continue;
+		}
+		vector<reference<const ParsedExpression>> entries;
+		FindColumnEntries(*node.from_table, term.get().Cast<ColumnRefExpression>(), entries);
+		for (auto &entry : entries) {
+			if (filter_entries.insert(&entry.get()).second) {
+				marked.push_back(entry);
+			}
+		}
+	}
+}
+
 //! A condition that is moved into the select list is converted to BOOLEAN
 static unique_ptr<ParsedExpression> SQLiteBooleanCondition(unique_ptr<ParsedExpression> condition) {
 	if (SQLiteIsBooleanExpression(*condition)) {
@@ -4308,6 +4528,15 @@ string SQLiteSQLWriter::WriteSelectNode(const SelectNode &node) {
 		if (result_node.get() == &node) {
 			result_node = expanded.get();
 		}
+		for (idx_t i = 0; i < node.select_list.size(); i++) {
+			if (filter_entries.count(node.select_list[i].get()) > 0) {
+				filter_entries.insert(expanded->Cast<SelectNode>().select_list[i].get());
+			}
+		}
+		if (!node.cte_map.map.empty()) {
+			// the CTEs of the copy are written
+			cte_scopes.back() = expanded->cte_map;
+		}
 		owned_nodes.push_back(std::move(expanded));
 		return WriteExpandedSelectNode(owned_nodes.back()->Cast<SelectNode>());
 	}
@@ -4375,6 +4604,20 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 			return WriteFilteredSelectNode(node);
 		}
 	}
+	// the CTEs are written first, a filter of one of them can name an entry of an earlier one
+	vector<reference<const ParsedExpression>> filtered_entries;
+	MarkFilterEntries(node, filtered_entries);
+	vector<reference<const QueryNode>> ctes;
+	for (auto &cte : node.cte_map.map) {
+		// the CTEs of a CTE itself are not in scope here
+		if (cte.second->query_node && cte.second->query_node->type == QueryNodeType::SELECT_NODE &&
+		    cte.second->query_node->cte_map.map.empty()) {
+			ctes.push_back(*cte.second->query_node);
+		}
+	}
+	for (idx_t i = ctes.size(); i > 0; i--) {
+		MarkFilterEntries(ctes[i - 1].get().Cast<SelectNode>(), filtered_entries);
+	}
 	string result = WriteCTEMap(node.cte_map);
 	table_scopes.emplace_back();
 	if (node.from_table) {
@@ -4393,7 +4636,8 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 		}
 		auto &select_expr = *node.select_list[i];
 		result_value = result_values && SQLiteIsResultValue(select_expr);
-		result += WriteExpression(select_expr);
+		result +=
+		    filter_entries.count(&select_expr) > 0 ? WriteFilter(select_expr, false) : WriteExpression(select_expr);
 		result_value = false;
 		if (!select_expr.GetAlias().empty()) {
 			result += " AS " + WriteIdentifier(select_expr.GetAlias());
@@ -4432,6 +4676,9 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 	}
 	result += WriteResultModifiers(node);
 	table_scopes.pop_back();
+	for (auto &entry : filtered_entries) {
+		filter_entries.erase(&entry.get());
+	}
 	return result;
 }
 

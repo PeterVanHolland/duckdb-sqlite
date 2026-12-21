@@ -61,6 +61,15 @@ private:
 	string reason;
 };
 
+//! Where the value of a column of a FROM clause comes from
+enum class SQLiteColumnSource : uint8_t {
+	UNKNOWN,
+	//! A column of a table that only column references pass on
+	TABLE,
+	//! An expression of a subquery, view or CTE that SQLite merges into the query around it
+	EXPRESSION
+};
+
 //! A relation of a FROM clause - the name it is bound to, and the names and types of its columns
 struct SQLiteRelation {
 	string binding;
@@ -112,10 +121,25 @@ private:
 	void CollectColumnReferences(QueryNode &node);
 	optional_ptr<SQLiteTableEntry> LookupTable(const BaseTableRef &ref);
 	optional_ptr<ViewCatalogEntry> LookupView(const BaseTableRef &ref);
+	//! The subquery that stands for a reference to a view
+	const TableRef &GetViewRef(const BaseTableRef &ref, ViewCatalogEntry &view);
 	//! Writes a reference to a view of the database as a subquery of the query of the view
 	string WriteViewRef(const BaseTableRef &ref, ViewCatalogEntry &view);
 	optional_ptr<SQLiteTableEntry> LookupTable(const QualifiedName &qualified_name);
 	bool IsCTEReference(const BaseTableRef &ref);
+	optional_ptr<const CommonTableExpressionInfo> FindCTE(const BaseTableRef &ref);
+	//! Finds the defining entry of a column in a subquery, view or CTE that SQLite merges, and its FROM clause
+	optional_ptr<const ParsedExpression> FindColumnEntry(const TableRef &ref, const ColumnRefExpression &column_ref,
+	                                                     optional_ptr<const TableRef> &from,
+	                                                     SQLiteColumnSource &source);
+	//! Traces a column of a FROM clause to its source through the entries that pass it on
+	SQLiteColumnSource FindColumnEntries(const TableRef &ref, const ColumnRefExpression &column_ref,
+	                                     vector<reference<const ParsedExpression>> &entries);
+	SQLiteColumnSource FindColumnSource(const ColumnRefExpression &column_ref);
+	//! Whether a table of a FROM clause can have an index on an expression
+	bool HasExpressionIndex(const TableRef &ref);
+	//! Adds the entries that the filters of a SELECT name to filter_entries
+	void MarkFilterEntries(const SelectNode &node, vector<reference<const ParsedExpression>> &marked);
 
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
@@ -220,8 +244,8 @@ private:
 	string WriteCase(const CaseExpression &case_expr);
 	//! Writes an expression that is used as a condition - converted to BOOLEAN like DuckDB does
 	string WriteCondition(const ParsedExpression &expr);
-	//! Writes the condition of a WHERE, ON or HAVING clause
-	string WriteFilter(const ParsedExpression &expr);
+	//! Writes the condition of a WHERE, ON or HAVING clause, or an expression whose value filters the rows
+	string WriteFilter(const ParsedExpression &expr, bool condition = true);
 	string WriteSubquery(const SubqueryExpression &subquery);
 	//! Verify that SQLite can evaluate a (correlated) subquery efficiently
 	void VerifyCorrelatedSubquery(const QueryNode &node);
@@ -262,6 +286,12 @@ private:
 	unordered_set<const ParsedExpression *> filter_terms;
 	//! Whether the LIKE that is being written is one of them
 	bool like_is_filter_term = false;
+	//! The select list entries that filter the rows of the query around their query
+	unordered_set<const ParsedExpression *> filter_entries;
+	//! Whether such an entry is being written
+	bool filter_entry = false;
+	//! The subqueries that stand for the references to views
+	unordered_map<const BaseTableRef *, reference<const TableRef>> view_refs;
 	//! Whether the query of a CREATE TABLE AS is written - its constructs must be translated whatever types they
 	//! operate on
 	bool create_table_as = false;

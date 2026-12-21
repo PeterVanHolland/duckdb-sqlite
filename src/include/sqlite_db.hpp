@@ -66,9 +66,10 @@ public:
 	void GetTableInfo(const string &table_name, bool utf8, ColumnList &columns,
 	                  vector<unique_ptr<Constraint>> &constraints, bool all_varchar, vector<bool> &utf8_text_affinity,
 	                  SQLiteTableShape &shape);
-	//! The row id, its alias and the leading columns of indexes, and whether a unique index has a non-BINARY collation
+	//! The row id, its alias and the leading columns of indexes, whether a unique index has a non-BINARY collation and
+	//! whether an index has an expression as a key
 	case_insensitive_set_t GetIndexedColumns(const string &table_name, const SQLiteTableShape &shape,
-	                                         bool &non_binary_unique_key);
+	                                         bool &non_binary_unique_key, bool &expression_index);
 	//! Whether each column of a table compares strings with the BINARY collation
 	vector<bool> GetBinaryCollation(const string &table_name, const ColumnList &columns);
 	//! Whether each column has REAL affinity (stores no integers)

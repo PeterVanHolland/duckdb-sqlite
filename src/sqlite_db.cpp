@@ -464,9 +464,10 @@ void SQLiteDB::GetTableInfo(const string &table_name, bool utf8, ColumnList &col
 }
 
 case_insensitive_set_t SQLiteDB::GetIndexedColumns(const string &table_name, const SQLiteTableShape &shape,
-                                                   bool &non_binary_unique_key) {
+                                                   bool &non_binary_unique_key, bool &expression_index) {
 	case_insensitive_set_t result;
 	non_binary_unique_key = false;
+	expression_index = false;
 	if (!shape.rowid_name.empty()) {
 		result.insert(shape.rowid_name);
 	}
@@ -490,6 +491,8 @@ case_insensitive_set_t SQLiteDB::GetIndexedColumns(const string &table_name, con
 			if (stmt.GetValue<int>(0) == 0 && stmt.GetType(2) == SQLITE_TEXT) {
 				result.insert(stmt.GetValue<string>(2));
 			}
+			// a key without a column name is an expression
+			expression_index = expression_index || stmt.GetType(2) == SQLITE_NULL;
 			if (index.second && stmt.GetType(4) == SQLITE_TEXT &&
 			    !StringUtil::CIEquals(stmt.GetValue<string>(4), "BINARY")) {
 				non_binary_unique_key = true;

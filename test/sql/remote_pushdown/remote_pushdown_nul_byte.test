@@ -409,7 +409,8 @@ EXPLAIN SELECT k, s LIKE '%a%b%', s LIKE '_', upper(s) LIKE 'A_B%', s GLOB 'a?b'
 physical_plan	<REGEX>:(?s).*Sqlite Query.*, duckdb_like\("s", '%a%b%'\).*, duckdb_like\("s", '_'\).*, duckdb_like\(duckdb_upper\("s"\), 'A_B%'\).*, duckdb_glob\("s", 'a\?b'\).*
 
 # as a term of a WHERE, ON or HAVING clause the function of a column follows a GLOB for the start of the pattern:
-# SQLite can search an index for it, also through a subquery, and can skip the function when the GLOB is false
+# SQLite can search an index for it, also through a subquery that passes the column on, and can skip the function
+# when the GLOB is false
 query II
 EXPLAIN SELECT k FROM s.t WHERE k > 0 AND (s LIKE 'a_b%' OR NOT (s GLOB 'ab*ef')) ORDER BY k
 ----
@@ -418,7 +419,7 @@ physical_plan	<REGEX>:(?s).*Sqlite Query.*\(\("s" GLOB 'a\*'\) AND duckdb_like\(
 query II
 EXPLAIN SELECT k FROM (SELECT k, upper(s) AS v, s AS w FROM s.t) q WHERE v LIKE 'A_B%' OR w LIKE 'ab_c%' ORDER BY k
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*\(\("v" GLOB 'A\*'\) AND duckdb_like\("v", 'A_B%'\)\) OR \(\("w" GLOB 'ab\*'\) AND duckdb_like\("w", 'ab_c%'\)\).*
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(duckdb_like\("v", 'A_B%'\) OR \(\("w" GLOB 'ab\*'\) AND duckdb_like\("w", 'ab_c%'\)\)\).*
 
 query II
 EXPLAIN WITH c AS (SELECT k, s FROM s.t) SELECT k FROM c WHERE s NOT LIKE 'a_b%' ORDER BY k
@@ -482,10 +483,11 @@ EXPLAIN SELECT u, count(*) FROM s.t GROUP BY u HAVING max(s) LIKE 'a_b%' ORDER B
 ----
 physical_plan	<REGEX>:(?s).*Sqlite Query.*HAVING duckdb_like\(max\("s"\), 'a_b%'\).*
 
+# an expression of a subquery that the WHERE clause around it names filters the rows as well
 query II
 EXPLAIN SELECT k FROM (SELECT k, s LIKE 'a_b%' AS ok FROM s.t) q WHERE ok ORDER BY k
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*, duckdb_like\("s", 'a_b%'\) AS "ok".*
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB 'a\*'\) AND duckdb_like\("s", 'a_b%'\)\) AS "ok".*
 
 # characters that are special in a GLOB pattern are in brackets, or part of the string that is compared
 query II
