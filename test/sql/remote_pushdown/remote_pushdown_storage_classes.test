@@ -660,9 +660,9 @@ EXPLAIN SELECT k, o.j + 1 FROM s.mixed m LEFT JOIN s.other o USING (k)
 physical_plan	<REGEX>:(?s).*Sqlite Query.*LEFT JOIN \(SELECT \* FROM "other" AS "o" WHERE duckdb_check_type\("k", 'BIGINT', 'k'\) AND duckdb_check_type\("j", 'BIGINT', 'j'\)\) AS "o" USING \("k"\).*
 
 query II
-EXPLAIN SELECT q.k, o.j + 1 FROM s.other o RIGHT JOIN (SELECT k FROM s.mixed) q ON o.k = q.k
+EXPLAIN SELECT o.j + 1 FROM s.other o RIGHT JOIN s.mixed m ON o.j = 60
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*RIGHT JOIN \(SELECT "k" FROM .*
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_check_type\("j", 'BIGINT', 'j'\)\) AS "o" RIGHT JOIN "mixed" AS "m" ON .*
 
 query II
 EXPLAIN SELECT rowid, k + 1 FROM s.target ORDER BY rowid

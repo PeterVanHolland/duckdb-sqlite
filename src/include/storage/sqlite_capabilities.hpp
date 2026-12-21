@@ -54,11 +54,13 @@ public:
 	//! Whether SQLite merges a subquery that is the right operand of the join into its query (the SELECT of the join,
 	//! if any). It joins the rows of a subquery that it does not merge without the indexes of the table that is read
 	static bool FlattensRightOperand(const JoinRef &join, optional_ptr<const QueryNode> node);
+	//! Whether SQLite reads a right operand of the join that is not a table again for every row of the left operand
+	static bool RepeatsRightOperand(const JoinRef &join);
 
 	//! Whether an expression / query can be serialized without depending on the types it operates on, and without
 	//! using the functions of the extension - statements that are pushed down cannot be executed locally instead
-	//! With dispatch the query decides whether its statement is pushed down as a whole, which a query that the writer
-	//! leaves to DuckDB when it checks the values of its tables is not. Without it the query is the one of a view
+	//! With dispatch a query with a join that the writer leaves to DuckDB is not supported, so that its statement is
+	//! not pushed down as a whole. Without dispatch the query is the one of a view
 	bool SupportsStatementExpression(ParsedExpression &expr, bool dispatch = true);
 	bool SupportsStatementQuery(QueryNode &node, bool dispatch = true);
 

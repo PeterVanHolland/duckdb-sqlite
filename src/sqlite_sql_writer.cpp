@@ -3547,8 +3547,16 @@ static string SQLiteJoinConditions(const vector<string> &conditions) {
 	return result + ")";
 }
 
-string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref, bool flattened) {
+//! The join runs in DuckDB when SQLite would read its right side again for every row of the left side
+static void SQLiteVerifyReadOnce(bool repeated) {
+	if (repeated) {
+		throw SQLitePushdownNotSupported("a RIGHT or FULL JOIN whose right side is not a plain table");
+	}
+}
+
+string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref, bool flattened, bool repeated) {
 	if (IsCTEReference(ref)) {
+		SQLiteVerifyReadOnce(repeated);
 		auto name = WriteIdentifier(ref.Table());
 		auto alias = ref.alias.empty() ? name : WriteIdentifier(ref.alias);
 		if (!ref.column_name_alias.empty()) {
@@ -3565,6 +3573,7 @@ string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref, bool flattene
 	if (!table) {
 		auto view = LookupView(ref);
 		if (view) {
+			SQLiteVerifyReadOnce(repeated);
 			return WriteViewRef(ref, *view);
 		}
 		throw SQLitePushdownNotSupported("table " + ref.Table().GetIdentifierName() + " not found");
@@ -3621,6 +3630,7 @@ string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref, bool flattene
 	if (!requires_conversion && condition.empty()) {
 		return ref.alias.empty() ? table_name : table_name + " AS " + binding;
 	}
+	SQLiteVerifyReadOnce(repeated);
 	// read the columns the way the table scan reads them
 	if (ref.column_name_alias.size() > reads.size()) {
 		throw SQLitePushdownNotSupported("too many column aliases");
@@ -3861,10 +3871,13 @@ string SQLiteSQLWriter::WriteTableRef(const TableRef &ref) {
 		if (filters_right) {
 			filter_sources.push_back({*join.condition, *join.right});
 		}
+		// a view is only stored, and a CREATE TABLE AS statement cannot be executed in DuckDB instead
+		bool repeated = SQLiteCapabilities::RepeatsRightOperand(join) && !statement_mode && !create_table_as;
 		if (join.right->type == TableReferenceType::BASE_TABLE) {
 			auto flattened = SQLiteCapabilities::FlattensRightOperand(join, from_select.get());
-			result += WriteBaseTableRef(join.right->Cast<BaseTableRef>(), flattened);
+			result += WriteBaseTableRef(join.right->Cast<BaseTableRef>(), flattened, repeated);
 		} else {
+			SQLiteVerifyReadOnce(repeated);
 			result += WriteTableRef(*join.right);
 		}
 		if (filters_right) {

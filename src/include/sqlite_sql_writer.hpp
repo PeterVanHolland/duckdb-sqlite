@@ -203,9 +203,9 @@ private:
 	string GetResultColumnName(const QueryNode &node);
 
 	string WriteTableRef(const TableRef &ref);
-	//! A table of a FROM clause. SQLite joins a table that is not flattened without its indexes when it is read through
-	//! a subquery
-	string WriteBaseTableRef(const BaseTableRef &ref, bool flattened = true);
+	//! A table of a FROM clause. Without flattened SQLite joins a table that is read through a subquery without its
+	//! indexes. With repeated SQLite reads such a subquery again for every row of the left side of the join
+	string WriteBaseTableRef(const BaseTableRef &ref, bool flattened = true, bool repeated = false);
 	//! Rename the columns of a relation (SQLite has no column alias lists for relations)
 	string WriteColumnAliases(const string &relation, const vector<Identifier> &aliases, const vector<string> &names,
 	                          const string &alias);

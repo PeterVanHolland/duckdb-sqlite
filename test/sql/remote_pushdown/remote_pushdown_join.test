@@ -352,30 +352,31 @@ EXPLAIN SELECT * FROM s.a SEMI JOIN s.b ON a.i = b.i
 ----
 physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE EXISTS \(SELECT 1 FROM \(SELECT \* FROM "b" WHERE duckdb_check_type\("i", 'BIGINT', 'i'\) AND duckdb_check_type\("w", 'VARCHAR', 'w'\)\) AS "b" WHERE \("a"."i" = "b"."i"\)\)\) AS "a".*
 
+# SQLite reads a subquery as the right side of a RIGHT or FULL JOIN again for every row of the left side
 query II
 EXPLAIN SELECT a.i, b.i FROM s.a RIGHT JOIN (SELECT i FROM s.b) b ON a.i = b.i
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*RIGHT JOIN \(SELECT "i" FROM .*\) AS "b" ON \("a"."i" = "b"."i"\)\).*
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
 
 query II
 EXPLAIN SELECT * FROM s.a RIGHT JOIN (SELECT i, w FROM s.b) b ON a.i = b.i
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*RIGHT JOIN \(SELECT "i", "w" FROM .*\) AS "b" ON \("a"."i" = "b"."i"\)\).*
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
 
 query II
 EXPLAIN SELECT i, b.w FROM s.a RIGHT JOIN (SELECT i, w FROM s.b) b USING (i)
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*RIGHT JOIN \(SELECT "i", "w" FROM .*\) AS "b" USING \("i"\)\).*
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
 
 query II
 EXPLAIN SELECT a.i, b.i FROM s.a FULL OUTER JOIN (SELECT i FROM s.b) b ON a.i = b.i
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*FULL JOIN \(SELECT "i" FROM .*\) AS "b" ON \("a"."i" = "b"."i"\)\).*
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
 
 query II
 EXPLAIN SELECT i, b.w FROM s.a FULL JOIN (SELECT i, w FROM s.b) b USING (i)
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*FULL JOIN \(SELECT "i", "w" FROM .*\) AS "b" USING \("i"\)\).*
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
 
 # SQLite reads the right table of a RIGHT or FULL JOIN without its indexes through the subquery that checks its values
 query II

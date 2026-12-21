@@ -1444,8 +1444,12 @@ bool SQLiteCapabilities::SupportsStatementExpression(ParsedExpression &expr, boo
 	return result;
 }
 
+bool SQLiteCapabilities::RepeatsRightOperand(const JoinRef &join) {
+	return join.type == JoinType::RIGHT || join.type == JoinType::OUTER;
+}
+
 bool SQLiteCapabilities::FlattensRightOperand(const JoinRef &join, optional_ptr<const QueryNode> node) {
-	if (join.type == JoinType::RIGHT || join.type == JoinType::OUTER) {
+	if (RepeatsRightOperand(join)) {
 		return false;
 	}
 	if (join.type != JoinType::LEFT || !node) {
@@ -1460,16 +1464,18 @@ bool SQLiteCapabilities::FlattensRightOperand(const JoinRef &join, optional_ptr<
 	return true;
 }
 
-//! Whether a join of the FROM clause of the query has a table as right operand where SQLite does not flatten
-static bool SQLiteJoinsUnflattenedTable(const TableRef &ref, const QueryNode &node) {
+//! Whether a join of the FROM clause of the query has a table as right operand where SQLite does not flatten, or
+//! another right operand that SQLite reads repeatedly
+static bool SQLiteJoinsUnflattenedOperand(const TableRef &ref, const QueryNode &node) {
 	if (ref.type != TableReferenceType::JOIN) {
 		return false;
 	}
 	auto &join = ref.Cast<JoinRef>();
-	if (join.right->type == TableReferenceType::BASE_TABLE && !SQLiteCapabilities::FlattensRightOperand(join, &node)) {
+	if (join.right->type == TableReferenceType::BASE_TABLE ? !SQLiteCapabilities::FlattensRightOperand(join, &node)
+	                                                       : SQLiteCapabilities::RepeatsRightOperand(join)) {
 		return true;
 	}
-	return SQLiteJoinsUnflattenedTable(*join.left, node) || SQLiteJoinsUnflattenedTable(*join.right, node);
+	return SQLiteJoinsUnflattenedOperand(*join.left, node) || SQLiteJoinsUnflattenedOperand(*join.right, node);
 }
 
 bool SQLiteCapabilities::SupportsStatementQuery(QueryNode &node, bool dispatch) {
@@ -1503,8 +1509,8 @@ bool SQLiteCapabilities::SupportsStatementQuery(QueryNode &node, bool dispatch) 
 		return false;
 	}
 	if (dispatch && node.type == QueryNodeType::SELECT_NODE && node.Cast<SelectNode>().from_table &&
-	    SQLiteJoinsUnflattenedTable(*node.Cast<SelectNode>().from_table, node)) {
-		// a table whose values are checked is not pushed down there
+	    SQLiteJoinsUnflattenedOperand(*node.Cast<SelectNode>().from_table, node)) {
+		// the writer leaves such a join to DuckDB
 		return false;
 	}
 	for (auto &cte : node.cte_map.map) {
