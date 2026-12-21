@@ -1,0 +1,286 @@
+# name: test/sql/remote_pushdown/remote_pushdown_upsert_checks.test
+# description: A pushed down INSERT ... ON CONFLICT DO UPDATE checks the values that it reads from the existing row
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_upsert_checks_l.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_upsert_checks_s.db' AS s (TYPE SQLITE)
+
+foreach db l s
+
+# rows 1 and 2 hold values whose storage class does not match the type of their column
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE t(i INTEGER PRIMARY KEY, v INTEGER, w INTEGER, c VARCHAR, d DOUBLE)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO t VALUES (1, 1.7, 7, ''x'', 1.5), (2, ''abc'', 7, x''6162'', ''zz''), (3, 3, 7, ''y'', 2.5), (4, NULL, 7, NULL, NULL)')
+
+# a value of the existing row that the update reads raises the error of the table scan
+statement error
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = t.v + 1
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT INTO {db}.t VALUES (2, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = t.v * 2
+----
+Invalid type in column "v": column was declared as integer
+
+statement error
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = v + 1
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT INTO {db}.t AS x VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = x.v + excluded.v
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT DO UPDATE SET w = abs(t.v)
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = main.t.v + 1
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+# also when other columns that the statement reads hold good values
+statement error
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = t.i + t.w + t.v
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT INTO {db}.t VALUES (2, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET c = t.c || '!'
+----
+column was declared as text, found "ab" of type "blob" instead
+
+statement error
+INSERT INTO {db}.t VALUES (2, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET d = t.d + 1
+----
+expected float or integer, found "zz" of type "text" instead
+
+# also a value that only the condition reads
+statement error
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = 1 WHERE t.v > 0
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+# a condition that is false for the row and a CASE branch that is not taken do not keep the checks away
+statement error
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = t.v WHERE t.w > 100
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = t.v WHERE excluded.w = 1 OR t.w = 99
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = CASE WHEN excluded.v > 100 THEN t.v ELSE 0 END
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+# the statement stores nothing when one of its rows raises the error
+statement error
+INSERT INTO {db}.t VALUES (3, 5, 0, 'n', 0), (9, 5, 0, 'n', 0), (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = t.v + 1
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+query IIIIIIII
+FROM sqlite_query({db}, 'SELECT i, v, typeof(v), w, quote(c), typeof(c), d, typeof(d) FROM t ORDER BY i')
+----
+1	1.7	real	7	'x'	text	1.5	real
+2	abc	text	7	X'6162'	blob	zz	text
+3	3	integer	7	'y'	text	2.5	real
+4	NULL	null	7	NULL	null	NULL	null
+
+# the columns that the statement does not read are not checked
+statement ok
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = t.w + 1
+
+statement ok
+INSERT INTO {db}.t VALUES (2, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = excluded.w + 2 WHERE excluded.v > t.w - 100
+
+# a row with good values is read and updated, whatever the other rows hold
+statement ok
+INSERT INTO {db}.t VALUES (3, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = t.v + 1, c = t.c || '!', d = t.d + 1
+
+# a row without a conflict is inserted
+statement ok
+INSERT INTO {db}.t VALUES (9, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = t.v + 1
+
+# a NULL passes the check
+statement ok
+INSERT INTO {db}.t VALUES (4, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = coalesce(t.v, -1), c = coalesce(t.c, 'null'), d = coalesce(t.d, -1.5)
+
+# the condition is kept: it is false for this row
+statement ok
+INSERT INTO {db}.t VALUES (3, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = t.v WHERE t.w > 100
+
+# and it is converted as DuckDB converts it: this text is true
+statement ok
+INSERT INTO {db}.t VALUES (9, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = t.w + 1 WHERE 'true'
+
+query IIIIIIII
+FROM sqlite_query({db}, 'SELECT i, v, typeof(v), w, quote(c), typeof(c), d, typeof(d) FROM t ORDER BY i')
+----
+1	1.7	real	8	'x'	text	1.5	real
+2	abc	text	2	X'6162'	blob	zz	text
+3	4	integer	7	'y!'	text	3.5	real
+4	NULL	null	-1	'null'	text	-1.5	real
+9	5	integer	1	'n'	text	0.0	real
+
+# the excluded values come from the statement: they replace a value that the scan does not read
+statement ok
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = EXCLUDED.v
+
+statement ok
+INSERT INTO {db}.t VALUES (2, 6, 0, 'n', 4) ON CONFLICT (i) DO UPDATE SET v = excluded.v + excluded.w, c = excluded.c, d = excluded.d WHERE excluded.v > 0
+
+# with the values replaced the statements that read them work
+statement ok
+INSERT INTO {db}.t VALUES (1, 0, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = t.v + 1 WHERE t.v > 0
+
+statement ok
+INSERT INTO {db}.t VALUES (2, 0, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = t.v * 2, c = t.c || '!', d = t.d + 1
+
+query IIIIIIII
+FROM sqlite_query({db}, 'SELECT i, v, typeof(v), w, quote(c), typeof(c), d, typeof(d) FROM t ORDER BY i')
+----
+1	6	integer	8	'x'	text	1.5	real
+2	6	integer	12	'n!'	text	5.0	real
+3	4	integer	7	'y!'	text	3.5	real
+4	NULL	null	-1	'null'	text	-1.5	real
+9	5	integer	1	'n'	text	0.0	real
+
+# DO NOTHING and INSERT OR REPLACE need no check of the values that they keep or replace
+statement ok
+FROM sqlite_query({db}, 'UPDATE t SET v = 1.7, d = ''zz'' WHERE i = 1')
+
+statement ok
+INSERT INTO {db}.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT DO NOTHING
+
+query IIII
+FROM sqlite_query({db}, 'SELECT i, v, typeof(v), d FROM t WHERE i = 1')
+----
+1	1.7	real	zz
+
+statement ok
+INSERT OR REPLACE INTO {db}.t VALUES (1, 5, 0, 'n', 0)
+
+query IIIIIIII
+FROM sqlite_query({db}, 'SELECT i, v, typeof(v), w, quote(c), typeof(c), d, typeof(d) FROM t WHERE i = 1')
+----
+1	5	integer	0	'n'	text	0.0	real
+
+statement ok
+FROM sqlite_query({db}, 'UPDATE t SET v = 1.7 WHERE i = 1')
+
+# an integer in a column that is a DOUBLE for the scan is no mismatch
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE num(i INTEGER PRIMARY KEY, n NUMERIC, d DOUBLE)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO num VALUES (1, 4, 1.5)')
+
+statement ok
+INSERT INTO {db}.num VALUES (1, 0, 0) ON CONFLICT (i) DO UPDATE SET d = num.n + num.d
+
+query IIII
+FROM sqlite_query({db}, 'SELECT i, typeof(n), d, typeof(d) FROM num')
+----
+1	integer	5.5	real
+
+endloop
+
+# the checks follow the references in the text of the statement, as in UPDATE and DELETE. Without the pushdown DuckDB
+# removes this reference before it scans the table and the statement works
+statement error
+INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = CASE WHEN false THEN t.v ELSE 3 END
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+# SQLite removes the checks together with a condition that is the constant false: the SET expression is not
+# evaluated and the row is unchanged. Without the pushdown DuckDB scans the column and raises the error
+statement ok
+INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = t.v WHERE false
+
+query IIII
+FROM sqlite_query(s, 'SELECT i, v, typeof(v), w FROM t WHERE i = 1')
+----
+1	1.7	real	0
+
+# the checks stand in front of the condition, for the columns of the existing row only
+query II
+EXPLAIN INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = t.v + 1
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*DO UPDATE SET "v" = .* WHERE duckdb_check_type\("t"\."v", 'BIGINT', 'v'\).*
+
+query II
+EXPLAIN INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = t.v WHERE t.w > 100
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.* WHERE duckdb_check_type\("t"\."v", 'BIGINT', 'v'\) AND duckdb_check_type\("t"\."w", 'BIGINT', 'w'\) AND \("t"\."w" > 100\).*
+
+query II
+EXPLAIN INSERT INTO s.t AS x VALUES (2, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET c = x.c || excluded.c, d = x.d + excluded.v
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.* WHERE duckdb_check_type\("x"\."c", 'VARCHAR', 'c'\) AND duckdb_check_type\("x"\."d", 'DOUBLE', 'd'\).*
+
+query II
+EXPLAIN INSERT INTO s.t AS x VALUES (2, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET c = x.c || excluded.c, d = x.d + excluded.v
+----
+physical_plan	<!REGEX>:(?s).*duckdb_check_type\("x"\."v".*
+
+query II
+EXPLAIN INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = excluded.v, w = excluded.w + 1 WHERE excluded.v > 0
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*DO UPDATE SET "v" = "excluded"\."v".* WHERE \("excluded"\."v" > 0\).*
+
+query II
+EXPLAIN INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = excluded.v, w = excluded.w + 1 WHERE excluded.v > 0
+----
+physical_plan	<!REGEX>:(?s).*duckdb_check_type.*
+
+query II
+EXPLAIN INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT DO NOTHING
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*ON CONFLICT DO NOTHING.*
+
+query II
+EXPLAIN INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT DO NOTHING
+----
+physical_plan	<!REGEX>:(?s).*duckdb_check_type.*
+
+query II
+EXPLAIN INSERT OR REPLACE INTO s.t VALUES (1, 5, 0, 'n', 0)
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*DO UPDATE SET "v" = "excluded"\."v".*
+
+query II
+EXPLAIN INSERT OR REPLACE INTO s.t VALUES (1, 5, 0, 'n', 0)
+----
+physical_plan	<!REGEX>:(?s).*duckdb_check_type.*
+
+# the statement with a RETURNING clause has the checks as well
+statement error
+INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = t.v + 1 RETURNING w
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+query III
+FROM sqlite_query(s, 'SELECT i, v, typeof(v) FROM t WHERE i = 1')
+----
+1	1.7	real
