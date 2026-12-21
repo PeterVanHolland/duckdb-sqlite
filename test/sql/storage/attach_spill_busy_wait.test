@@ -1,0 +1,55 @@
+# name: test/sql/storage/attach_spill_busy_wait.test
+# description: A write transaction beside a reader waits once for the lock of a cache spill, not for every page
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_spill_busy_wait.db' AS s (TYPE SQLITE, BUSY_TIMEOUT 500)
+
+statement ok
+CREATE TABLE s.t (i BIGINT, v VARCHAR)
+
+statement ok
+INSERT INTO s.t SELECT range, repeat('x', 100) FROM range(30000)
+
+# a reader holds a read transaction on the database
+statement ok con2
+BEGIN
+
+query I con2
+SELECT count(*) FROM s.t
+----
+30000
+
+statement ok
+CREATE TABLE started AS SELECT epoch_ms(now()) AS t
+
+statement ok con1
+BEGIN
+
+# the rows are deleted one by one, their pages do not fit the cache and cannot be written beside the reader
+statement ok con1
+DELETE FROM s.t
+
+statement ok
+CREATE TABLE deleted AS SELECT epoch_ms(now()) AS t
+
+statement error con1
+COMMIT
+----
+database is locked
+
+# the delete waited once for its spill and not minutes for every page, the commit waited the timeout again
+query II
+SELECT deleted.t - started.t BETWEEN 400 AND 30000, epoch_ms(now()) - deleted.t >= 400 FROM started, deleted
+----
+true	true
+
+statement ok con2
+COMMIT
+
+query I
+SELECT count(*) FROM s.t
+----
+30000

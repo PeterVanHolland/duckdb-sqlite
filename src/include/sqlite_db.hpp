@@ -28,6 +28,14 @@ struct SQLiteTableShape {
 	bool generated_columns = false;
 };
 
+//! The lock waits of a connection, shared with its busy handler
+struct SQLiteBusyState {
+	sqlite3 *db = nullptr;
+	int timeout = 0;
+	//! A wait of the write transaction has timed out
+	bool timed_out = false;
+};
+
 class SQLiteDB {
 public:
 	SQLiteDB();
@@ -94,16 +102,22 @@ public:
 
 	bool IsOpen();
 	void Close();
+	//! Lets the connection wait for a lock again after a wait that timed out
+	void ResetBusyWait();
 
 private:
 	static int GetOpenFlags(const SQLiteOpenOptions &options, bool is_shared, bool force_read_only = false);
-	static void ApplyBusyTimeout(sqlite3 *db, const SQLiteOpenOptions &options);
+	static void ApplyBusyTimeout(SQLiteDB &db, const SQLiteOpenOptions &options);
 	static void HandleOpenError(const string &path, int rc, ClientContext *context = nullptr);
 	//! Open read-only through DuckDB's FileSystem (the caching VFS)
 	static SQLiteDB OpenWithVFS(const string &path, const SQLiteOpenOptions &options, ClientContext &context,
 	                            bool is_shared);
 	//! Open a plain local SQLite database file through native SQLite
 	static SQLiteDB OpenLocal(const string &path, const SQLiteOpenOptions &options, bool is_shared = false);
+
+private:
+	//! Keeps its address when the connection moves
+	unique_ptr<SQLiteBusyState> busy_state;
 };
 
 } // namespace duckdb
