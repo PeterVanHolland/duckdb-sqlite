@@ -1,0 +1,168 @@
+# name: test/sql/storage/attach_view_over_sqlite_view.test
+# description: SQLite evaluates a view that sorts or compares the text columns of a view that DuckDB cannot bind
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_view_over_sqlite_view.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.a (g VARCHAR, i INTEGER)
+
+statement ok
+INSERT INTO s.a VALUES ('p', 4), ('p', 5), ('q', 10), ('r', 2)
+
+# DuckDB cannot bind these two views, so it sees their numbers and dates as text
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW sums AS SELECT g, total(i) AS t FROM a GROUP BY g')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW days AS SELECT strftime(''%Y-%m-%d'', 1700000000, ''unixepoch'') AS d')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW top AS SELECT max(t) AS m FROM sums ORDER BY m')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW ranked AS SELECT t, t, g AS t_1 FROM sums ORDER BY t DESC')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW names AS SELECT t_1 FROM ranked')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW below AS SELECT x.g AS a, y.g AS b FROM sums x JOIN sums y ON x.t < y.t WHERE EXISTS (SELECT 1 FROM top WHERE m >= x.t)')
+
+query T
+SELECT m FROM s.top
+----
+10.0
+
+query TTT
+SELECT t, "t:1", t_1 FROM s.ranked
+----
+10.0	10.0	q
+9.0	9.0	p
+2.0	2.0	r
+
+query T
+SELECT t_1 FROM s.names
+----
+q
+p
+r
+
+query TT rowsort
+SELECT a, b FROM s.below
+----
+p	q
+r	p
+r	q
+
+# DuckDB evaluates a view that can mean something else in SQLite
+statement ok
+CREATE VIEW s.dates AS SELECT CAST(CAST(d AS DATE) AS VARCHAR) AS d FROM s.days
+
+statement ok
+CREATE VIEW s.last_date AS SELECT max(d) AS d FROM s.dates
+
+statement ok
+CREATE VIEW s.counts AS SELECT g, count(t) AS c FROM s.sums GROUP BY g
+
+statement ok
+CREATE VIEW s.constant AS SELECT 'x' AS x
+
+statement ok
+CREATE VIEW s.alias AS SELECT t AS "x y", "x y" AS z FROM s.sums WHERE g = 'q'
+
+statement ok
+CREATE VIEW s.single AS SELECT g FROM s.sums GROUP BY g HAVING count(*) = 1
+
+statement ok
+CREATE VIEW s.with_table AS SELECT g, t FROM s.sums WHERE g = 'q' AND EXISTS (SELECT 1 FROM s.a)
+
+statement ok
+CREATE VIEW s.later AS WITH names AS (SELECT m FROM s.top), top AS (SELECT min(t) AS m FROM s.sums) SELECT * FROM names
+
+statement ok
+CREATE VIEW s.subquery AS SELECT * FROM (SELECT min(g) AS t, max(g) AS t, 'x' AS t_1 FROM s.sums)
+
+query TITTTTT
+SELECT last_date.d, c + 1, z, single.g, with_table.t, later.m, subquery.t_1
+FROM s.last_date, s.counts, s.constant, s.alias, s.single, s.with_table, s.names, s.later, s.subquery
+WHERE counts.g = names.t_1 AND names.t_1 = with_table.g AND names.t_1 = single.g
+----
+2023-11-14	2	10.0	q	10.0	10.0	r
+
+statement ok
+CREATE VIEW s.lists AS SELECT g FROM s.sums GROUP BY g ORDER BY max(t, 1)
+
+query T
+SELECT g FROM s.lists
+----
+q
+r
+p
+
+query T
+SELECT view_name FROM duckdb_views() WHERE database_name = 's' AND contains(sql, 'sqlite_query(') ORDER BY view_name
+----
+below
+days
+names
+ranked
+sums
+top
+
+# a view that is created or replaced also changes the views that read it
+statement ok
+CREATE TABLE copy AS SELECT '5' AS t
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW last_copy AS SELECT max(t) AS m FROM copy')
+
+statement ok
+BEGIN
+
+query TT
+SELECT top.m, last_copy.m FROM s.top, s.last_copy
+----
+10.0	5
+
+statement ok
+CREATE VIEW s.copy AS SELECT t FROM s.sums
+
+query T
+SELECT m FROM s.last_copy
+----
+10.0
+
+statement ok
+CREATE OR REPLACE VIEW s.sums AS SELECT 9 / 4 AS t
+
+query T
+SELECT m FROM s.top
+----
+2.25
+
+statement ok
+ROLLBACK
+
+statement ok
+DELETE FROM s.a WHERE g = (SELECT t_1 FROM s.names LIMIT 1)
+
+query TI
+SELECT g, i FROM s.a ORDER BY ALL
+----
+p	4
+p	5
+r	2
+
+# the statement still uses the entry of the table that it replaces
+statement ok
+CREATE OR REPLACE TABLE s.a AS SELECT name AS g, cid AS i FROM pragma_table_info('s.a')
+
+query TI
+SELECT g, i FROM s.a
+----
+g	0
+i	1

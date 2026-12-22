@@ -47,7 +47,7 @@ SELECT opens FROM opening_hours;
 -- 09:30:00.5
 ```
 
-DuckDB reads a view with the SQL that the file stores. When DuckDB cannot bind that SQL, for example because it calls a function that only SQLite has, SQLite evaluates the view and all its columns are `VARCHAR`.
+DuckDB reads a view with the SQL that the file stores. When DuckDB cannot bind that SQL, for example because it calls a function that only SQLite has, SQLite evaluates the view and all its columns are `VARCHAR`. SQLite also evaluates a view that reads only such views when SQLite can run it, the view returns only `VARCHAR` columns, only sorts, groups or compares columns or takes their `min` or `max`, and has no CTE and no subquery in `FROM`. Such a view sorts and compares by the rules of SQLite, which puts `NULL` first in ascending order. DuckDB evaluates every other view over such a view that it can bind and can still compare its numbers as text.
 
 ## Opening SQLite Databases Directly
 

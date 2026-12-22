@@ -3,6 +3,7 @@
 #include "storage/sqlite_index_entry.hpp"
 #include "storage/sqlite_schema_entry.hpp"
 #include "storage/sqlite_table_entry.hpp"
+#include "sqlite_stmt.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
@@ -12,9 +13,19 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/common/file_system.hpp"
 
 namespace duckdb {
+
+class SQLiteViewEntry : public ViewCatalogEntry {
+public:
+	SQLiteViewEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateViewInfo &info, bool evaluated_by_sqlite)
+	    : ViewCatalogEntry(catalog, schema, info), evaluated_by_sqlite(evaluated_by_sqlite) {
+	}
+
+	const bool evaluated_by_sqlite;
+};
 
 class SQLiteCatalogMap {
 public:
@@ -28,6 +39,8 @@ public:
 private:
 	mutex lock;
 	case_insensitive_map_t<unique_ptr<CatalogEntry>> catalog_entries;
+	// a running statement can still use these entries
+	vector<unique_ptr<CatalogEntry>> erased_entries;
 };
 
 optional_ptr<CatalogEntry> SQLiteCatalogMap::InsertEntry(const string &entry_name,
@@ -53,7 +66,15 @@ optional_ptr<CatalogEntry> SQLiteCatalogMap::GetEntry(const string &entry_name) 
 
 void SQLiteCatalogMap::EraseEntry(const string &entry_name) {
 	lock_guard<mutex> guard(lock);
-	catalog_entries.erase(entry_name);
+	for (auto entry = catalog_entries.begin(); entry != catalog_entries.end();) {
+		// any view can read the erased table or view
+		if (entry->second->type == CatalogType::VIEW_ENTRY || StringUtil::CIEquals(entry->first, entry_name)) {
+			erased_entries.push_back(std::move(entry->second));
+			entry = catalog_entries.erase(entry);
+		} else {
+			++entry;
+		}
+	}
 }
 
 void SQLiteCatalogMap::Clear() {
@@ -178,6 +199,60 @@ unique_ptr<CreateIndexInfo> FromCreateIndex(ClientContext &context, TableCatalog
 	return info;
 }
 
+static bool ReadsOnlyTextOfSQLiteViews(SQLiteCatalogMap &catalog_map, const CreateViewInfo &info) {
+	for (auto &type : info.types) {
+		if (type.id() != LogicalTypeId::VARCHAR) {
+			return false;
+		}
+	}
+	bool result = true;
+	ParsedExpressionIterator::EnumerateQueryNodes(*info.query->node, [&](QueryNode &node) {
+		if (!node.cte_map.map.empty()) {
+			result = false;
+		}
+		identifier_set_t names;
+		auto visit_ref = [&](TableRef &ref) {
+			if (ref.type == TableReferenceType::JOIN) {
+				return;
+			}
+			optional_ptr<CatalogEntry> entry;
+			if (ref.type == TableReferenceType::BASE_TABLE) {
+				entry = catalog_map.GetEntry(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+			}
+			if (!entry || entry->type != CatalogType::VIEW_ENTRY ||
+			    !entry->Cast<SQLiteViewEntry>().evaluated_by_sqlite) {
+				result = false;
+				return;
+			}
+			auto columns = entry->Cast<SQLiteViewEntry>().GetColumnInfo();
+			names.insert(columns->names.begin(), columns->names.end());
+		};
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    node, [](unique_ptr<ParsedExpression> &) {}, visit_ref);
+		if (node.type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		// SQLite reads a name in double quotes that it cannot find as a string
+		auto check_names = [&](unique_ptr<ParsedExpression> &expr) {
+			ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
+			    *expr, [&](const ColumnRefExpression &column) {
+				    if (!column.IsQualified() && names.count(column.GetColumnName()) == 0) {
+					    result = false;
+				    }
+			    });
+		};
+		auto &select_list = node.Cast<SelectNode>().select_list;
+		for (auto &expr : select_list) {
+			check_names(expr);
+		}
+		for (auto &expr : select_list) {
+			names.insert(expr->GetAlias());
+		}
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(node, check_names, [](TableRef &) {});
+	});
+	return result;
+}
+
 optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &context, const string &entry_name) {
 	auto entry = catalog_map->GetEntry(entry_name);
 	if (entry) {
@@ -212,22 +287,31 @@ optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &con
 		break;
 	}
 	case CatalogType::VIEW_ENTRY: {
+		auto &sqlite_db = GetDB(context);
 		string sql;
-		GetDB(context).GetViewInfo(entry_name, sql);
+		sqlite_db.GetViewInfo(entry_name, sql);
 
 		unique_ptr<CreateViewInfo> view_info;
 		try {
 			view_info = CreateViewInfo::FromCreateView(context, sqlite_catalog.GetMainSchema(), sql);
-		} catch (std::exception &ex) {
+		} catch (std::exception &) {
 			// DuckDB cannot bind the view, so SQLite evaluates it
-			auto view_sql = "SELECT * FROM main." + SQLiteUtils::WriteOptionallyQuoted(entry_name);
+		}
+		auto view_sql = "SELECT * FROM main." + SQLiteUtils::WriteOptionallyQuoted(entry_name);
+		SQLiteStatement stmt;
+		// SQLite also evaluates a view over such views because DuckDB would compare its numbers as text
+		auto evaluated_by_sqlite = !view_info || (ReadsOnlyTextOfSQLiteViews(*catalog_map, *view_info) &&
+		                                          sqlite_catalog.SupportsStatementQuery(*view_info->query->node) &&
+		                                          sqlite_db.TryPrepare(view_sql, stmt));
+		if (evaluated_by_sqlite) {
 			auto view_def =
 			    StringUtil::Format("CREATE VIEW %s AS FROM sqlite_query(%s, %s)", SQLIdentifier(entry_name),
 			                       SQLString(sqlite_catalog.GetName().GetIdentifierName()), SQLString(view_sql));
 			view_info = CreateViewInfo::FromCreateView(context, sqlite_catalog.GetMainSchema(), view_def);
 		}
 		view_info->internal = false;
-		result = make_uniq<ViewCatalogEntry>(sqlite_catalog, sqlite_catalog.GetMainSchema(), *view_info);
+		result =
+		    make_uniq<SQLiteViewEntry>(sqlite_catalog, sqlite_catalog.GetMainSchema(), *view_info, evaluated_by_sqlite);
 		break;
 	}
 	case CatalogType::INDEX_ENTRY: {

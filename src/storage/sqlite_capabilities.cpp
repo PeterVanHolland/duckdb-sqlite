@@ -1410,7 +1410,9 @@ bool SQLiteCapabilities::SupportsStatementExpression(ParsedExpression &expr) {
 	case ExpressionClass::FUNCTION: {
 		auto &func = expr.Cast<FunctionExpression>();
 		static const case_insensitive_set_t TYPE_INDEPENDENT_FUNCTIONS = {"count", "count_star", "min", "max"};
-		if (TYPE_INDEPENDENT_FUNCTIONS.count(func.FunctionName().GetIdentifierName()) == 0) {
+		if (TYPE_INDEPENDENT_FUNCTIONS.count(func.FunctionName().GetIdentifierName()) == 0 ||
+		    func.GetArguments().size() > 1) {
+			// min and max with two arguments return a list in DuckDB
 			return false;
 		}
 		break;
