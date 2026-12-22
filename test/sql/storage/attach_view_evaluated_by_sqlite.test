@@ -1,0 +1,104 @@
+# name: test/sql/storage/attach_view_evaluated_by_sqlite.test
+# description: SQLite evaluates a view that DuckDB cannot bind from the text that the file stores
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_view_evaluated_by_sqlite.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.a (i INTEGER, doc VARCHAR)
+
+statement ok
+INSERT INTO s.a VALUES (1, '{"n": 1}'), (2, '{"n": 2}'), (3, '{"n": 3}')
+
+# SQLite creates the views, DuckDB has no function total
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW v_concat AS SELECT total(i) AS x, 1 + 2 || 3 AS y FROM a')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW v_json AS SELECT i, doc ->> ''$.n'' + 1 AS x FROM a')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW v_union AS SELECT total(i) AS x, count(*) AS c FROM a WHERE i IN (SELECT 2) UNION ALL SELECT 0, 0')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW v_syntax AS SELECT i FROM a NOT INDEXED WHERE i LIKE ''2''')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW v_names (x, "y z") AS SELECT total(i), 1 + 2 || 3 FROM a')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW "it''s ""v""" AS SELECT total(i) AS x, total(i) AS x FROM a')
+
+# || binds stronger than + in SQLite
+query TT
+SELECT x, y FROM s.v_concat
+----
+6.0	24
+
+query TT
+SELECT i, x FROM s.v_json ORDER BY i
+----
+1	2
+2	3
+3	4
+
+query TT
+SELECT x, c FROM s.v_union ORDER BY c
+----
+0	0
+2.0	1
+
+query T
+SELECT i FROM s.v_syntax
+----
+2
+
+query TT
+SELECT x, "y z" FROM s.v_names
+----
+6.0	24
+
+query TT
+SELECT x, "x:1" FROM s."it's ""v"""
+----
+6.0	6.0
+
+query TI
+SELECT view_name, column_count FROM duckdb_views() WHERE database_name = 's' ORDER BY view_name
+----
+it's "v"	2
+v_concat	2
+v_json	2
+v_names	2
+v_syntax	1
+v_union	2
+
+# a temporary table of the connection does not hide the view
+statement ok
+BEGIN
+
+statement ok
+CALL sqlite_query('s', 'CREATE TEMP TABLE v_concat AS SELECT ''temp'' AS x, ''temp'' AS y')
+
+query TT
+SELECT x, y FROM s.v_concat
+----
+6.0	24
+
+statement ok
+ROLLBACK
+
+statement ok
+DETACH s
+
+# the name of the attachment is no keyword of DuckDB in the view
+statement ok
+ATTACH '{TEST_DIR}/attach_view_evaluated_by_sqlite.db' AS "user" (TYPE SQLITE)
+
+query TT
+SELECT x, y FROM "user".v_concat
+----
+6.0	24

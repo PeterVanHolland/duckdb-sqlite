@@ -140,24 +140,6 @@ SQLiteTransaction &SQLiteTransaction::Get(ClientContext &context, Catalog &catal
 	return Transaction::Get(context, catalog).Cast<SQLiteTransaction>();
 }
 
-string ExtractSelectStatement(const string &create_view) {
-	auto parser = Parser::GetBuiltinParser();
-	parser.ParseQuery(create_view);
-	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::CREATE_STATEMENT) {
-		throw BinderException(
-		    "Failed to create view from SQL string - \"%s\" - statement did not contain a single CREATE VIEW statement",
-		    create_view);
-	}
-	auto &create_statement = parser.statements[0]->Cast<CreateStatement>();
-	if (create_statement.info->type != CatalogType::VIEW_ENTRY) {
-		throw BinderException(
-		    "Failed to create view from SQL string - \"%s\" - view did not contain a CREATE VIEW statement",
-		    create_view);
-	}
-	auto &view_info = create_statement.info->Cast<CreateViewInfo>();
-	return view_info.query->ToString();
-}
-
 void ExtractColumnIds(const ParsedExpression &expr, TableCatalogEntry &table, CreateIndexInfo &info) {
 	if (expr.GetExpressionType() == ExpressionType::COLUMN_REF) {
 		auto &colref = expr.Cast<ColumnRefExpression>();
@@ -237,11 +219,11 @@ optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &con
 		try {
 			view_info = CreateViewInfo::FromCreateView(context, sqlite_catalog.GetMainSchema(), sql);
 		} catch (std::exception &ex) {
-			auto view_sql = ExtractSelectStatement(sql);
-			auto catalog_name = StringUtil::Replace(sqlite_catalog.GetName().GetIdentifierName(), "\"", "\"\"");
-			auto escaped_view_sql = StringUtil::Replace(view_sql, "'", "''");
-			auto view_def = StringUtil::Format("CREATE VIEW %s AS FROM sqlite_query(\"%s\", '%s')", entry_name,
-			                                   catalog_name, escaped_view_sql);
+			// DuckDB cannot bind the view, so SQLite evaluates it
+			auto view_sql = "SELECT * FROM main." + SQLiteUtils::WriteOptionallyQuoted(entry_name);
+			auto view_def =
+			    StringUtil::Format("CREATE VIEW %s AS FROM sqlite_query(%s, %s)", SQLIdentifier(entry_name),
+			                       SQLString(sqlite_catalog.GetName().GetIdentifierName()), SQLString(view_sql));
 			view_info = CreateViewInfo::FromCreateView(context, sqlite_catalog.GetMainSchema(), view_def);
 		}
 		view_info->internal = false;
