@@ -324,6 +324,7 @@ unique_ptr<TableRef> SQLiteCatalog::RemoteExecute(ClientContext &context, unique
 	SQLiteWriterResult query;
 	try {
 		query = SQLiteSQLWriter::WriteQuery(context, *this, *node);
+		SQLiteSQLWriter::VerifyComparedColumns(context, *node, *bound.plan, query.null_argument);
 	} catch (SQLitePushdownNotSupported &ex) {
 		// the query contains a construct that cannot be translated for the types it operates on
 		SQLitePrintPushdownFallback(ex.what());
