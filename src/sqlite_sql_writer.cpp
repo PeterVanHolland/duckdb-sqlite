@@ -36,7 +36,18 @@
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/column_binding_map.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_subquery_expression.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/function/cast_rules.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -74,7 +85,7 @@ SQLiteWriterResult SQLiteSQLWriter::WriteQuery(ClientContext &context, SQLiteCat
 	writer.result_node = &node;
 	SQLiteWriterResult result;
 	result.sql = writer.WriteQueryNode(node);
-	writer.VerifyComparedColumns();
+	result.null_argument = writer.null_argument;
 	return result;
 }
 
@@ -1497,6 +1508,15 @@ static string SQLiteComparisonOperator(ExpressionType type) {
 	}
 }
 
+//! Whether SQLite compares a value of a type with one of the target type as numbers
+static bool SQLiteIsNumericComparison(const LogicalType &type, const LogicalType &target) {
+	auto repr = SQLiteGetRepresentation(type);
+	auto target_repr = SQLiteGetRepresentation(target);
+	return (repr == SQLiteRepresentation::INTEGER || repr == SQLiteRepresentation::REAL) &&
+	       (target_repr == SQLiteRepresentation::INTEGER || target_repr == SQLiteRepresentation::REAL) &&
+	       type.id() != LogicalTypeId::BOOLEAN && target.id() != LogicalTypeId::BOOLEAN;
+}
+
 vector<string> SQLiteSQLWriter::WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands) {
 	vector<Value> values(operands.size());
 	vector<bool> is_constant(operands.size());
@@ -1533,11 +1553,7 @@ vector<string> SQLiteSQLWriter::WriteComparisonOperands(const vector<reference<c
 			continue;
 		}
 		auto expr_str = WriteExpression(operands[i].get());
-		auto repr = SQLiteGetRepresentation(types[i]);
-		bool numeric = (repr == SQLiteRepresentation::INTEGER || repr == SQLiteRepresentation::REAL) &&
-		               (target_repr == SQLiteRepresentation::INTEGER || target_repr == SQLiteRepresentation::REAL) &&
-		               types[i].id() != LogicalTypeId::BOOLEAN && target.id() != LogicalTypeId::BOOLEAN;
-		if (types[i] == target || numeric) {
+		if (types[i] == target || SQLiteIsNumericComparison(types[i], target)) {
 			// SQLite compares integers and reals by their numeric value
 			result.push_back(expr_str);
 		} else {
@@ -1722,65 +1738,284 @@ string SQLiteSQLWriter::WriteDisjunction(const ConjunctionExpression &disjunctio
 	return result + " AND (" + remaining + "))";
 }
 
-//! The column of an expression that compares a column with a constant, by = or by IN with a single value
-static optional_ptr<const ParsedExpression> SQLiteGetComparedColumn(const ParsedExpression &expr) {
-	optional_ptr<const ParsedExpression> column;
-	optional_ptr<const ParsedExpression> constant;
-	if (expr.GetExpressionType() == ExpressionType::COMPARE_EQUAL) {
-		auto &comparison = expr.Cast<ComparisonExpression>();
-		column = &comparison.Left();
-		constant = &comparison.Right();
-	} else if (expr.GetExpressionType() == ExpressionType::COMPARE_IN &&
-	           expr.Cast<OperatorExpression>().GetChildren().size() == 2) {
-		auto &children = expr.Cast<OperatorExpression>().GetChildren();
-		column = children[0].get();
-		constant = children[1].get();
-	} else {
-		return nullptr;
-	}
-	if (column->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
-		std::swap(column, constant);
-	}
-	Value value;
-	if (column->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
-	    !SQLiteCapabilities::TryGetConstantValue(*constant, value)) {
-		return nullptr;
-	}
-	return column;
+//! The writer leaves the cast of a number to a wider type of numbers out of a comparison
+static bool SQLiteIsNumericWidening(const LogicalType &type, const LogicalType &target) {
+	return SQLiteIsNumericComparison(type, target) && CastRules::ImplicitCast(type, target) >= 0;
 }
 
-void SQLiteSQLWriter::CollectComparedColumns(const ParsedExpression &expr, bool is_operand) {
-	auto compared = SQLiteGetComparedColumn(expr);
-	if (compared) {
-		compared_columns.insert(compared->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+//! The cast of a number to a wider type of numbers or to a truth value cannot fail in SQLite
+static bool SQLiteIsSafeCast(const LogicalType &type, const LogicalType &target) {
+	auto repr = SQLiteGetRepresentation(type);
+	if (target.id() == LogicalTypeId::BOOLEAN) {
+		return repr == SQLiteRepresentation::INTEGER || repr == SQLiteRepresentation::REAL;
 	}
-	if (is_operand && expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-		operand_columns.insert(expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
-	}
-	is_operand = is_operand || expr.GetExpressionClass() == ExpressionClass::FUNCTION ||
-	             expr.GetExpressionClass() == ExpressionClass::CAST;
-	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](const ParsedExpression &child) { CollectComparedColumns(child, is_operand); });
+	return SQLiteIsNumericWidening(type, target);
 }
 
-void SQLiteSQLWriter::CollectComparedColumns(const TableRef &ref) {
-	if (ref.type != TableReferenceType::JOIN) {
-		return;
+//! The writer writes a function of one value and the rounding of an integer as their argument
+static bool SQLiteIsWrittenAsArgument(ClientContext &context, const BoundFunctionExpression &function) {
+	static const case_insensitive_set_t SINGLE = {"+", "greatest", "least"};
+	static const case_insensitive_set_t ROUNDING = {"round", "round_even", "roundbankers", "trunc"};
+	auto &children = function.GetChildren();
+	auto name = function.Function().GetName().GetIdentifierName();
+	if (SINGLE.count(name) > 0) {
+		return children.size() == 1;
 	}
-	auto &join = ref.Cast<JoinRef>();
-	CollectComparedColumns(*join.left);
-	CollectComparedColumns(*join.right);
-	if (join.condition) {
-		CollectComparedColumns(*join.condition, false);
+	if (ROUNDING.count(name) == 0 || !SQLiteIsIntegerType(function.GetReturnType())) {
+		return false;
 	}
+	// a rounding to a negative number of digits changes the integer
+	Value digits;
+	return children.size() == 1 ||
+	       (children[1]->IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, *children[1], digits) &&
+	        !digits.IsNull() && digits.GetValue<int64_t>() >= 0);
 }
 
-void SQLiteSQLWriter::VerifyComparedColumns() {
-	for (auto &column : compared_columns) {
-		if (operand_columns.count(column) > 0) {
-			// SQLite puts the constant in place of the column and computes the function before it reads a row
-			throw SQLitePushdownNotSupported("a function of a column that the query compares with a constant");
+//! The argument that the writer writes in place of one side of a comparison
+static optional_ptr<const Expression> SQLiteGetWrittenArgument(ClientContext &context, const Expression &expr) {
+	if (BoundCastExpression::IsCast(expr)) {
+		auto &cast = expr.Cast<BoundFunctionExpression>();
+		bool is_widening = SQLiteIsNumericWidening(BoundCastExpression::SourceType(cast), cast.GetReturnType());
+		return is_widening ? &BoundCastExpression::Child(cast) : nullptr;
+	}
+	if (expr.GetExpressionType() == ExpressionType::BOUND_FUNCTION &&
+	    SQLiteIsWrittenAsArgument(context, expr.Cast<BoundFunctionExpression>())) {
+		return expr.Cast<BoundFunctionExpression>().GetChildren()[0].get();
+	}
+	return nullptr;
+}
+
+//! The columns that the conditions of a plan compare with a constant, and the ones inside their functions
+class SQLiteComparedColumns {
+public:
+	SQLiteComparedColumns(ClientContext &context, LogicalOperator &plan, optional_ptr<const LogicalOperator> skipped)
+	    : context(context), skipped(skipped) {
+		CollectOperators(plan);
+		for (auto &op : operators) {
+			CollectConditions(op.get());
 		}
+		// a column that a condition sets equal to a compared column has the constant as well
+		bool changed = true;
+		while (changed) {
+			changed = false;
+			for (auto &entry : equal) {
+				changed = AddCompared(entry.first, entry.second) || changed;
+				changed = AddCompared(entry.second, entry.first) || changed;
+			}
+		}
+	}
+
+	bool ComputesComparedColumn(bool null_argument) const {
+		// the plan does not have a function that DuckDB binds as NULL
+		if (null_argument && !compared.empty()) {
+			return true;
+		}
+		for (auto &column : compared) {
+			if (read.operands.count(column) > 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+private:
+	//! The columns that an expression reads, apart the ones inside a function or a conversion
+	struct SourceColumns {
+		column_binding_set_t columns;
+		column_binding_set_t operands;
+	};
+
+	void CollectOperators(LogicalOperator &op) {
+		operators.push_back(op);
+		for (auto &table_index : op.GetTableIndex()) {
+			sources.emplace(table_index, op);
+		}
+		LogicalOperatorVisitor::EnumerateExpressions(op,
+		                                             [&](unique_ptr<Expression> *expr) { CollectSubqueries(**expr); });
+		for (auto &child : op.children) {
+			CollectOperators(*child);
+		}
+	}
+
+	//! Collects the plans of the subqueries that an expression keeps, as the condition of an outer join does
+	void CollectSubqueries(const Expression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+			CollectOperators(*expr.Cast<BoundSubqueryExpression>().Subquery().plan);
+		}
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CollectSubqueries(child); });
+	}
+
+	static void Add(const SourceColumns &source, bool is_operand, SourceColumns &result) {
+		auto &columns = is_operand ? result.operands : result.columns;
+		columns.insert(source.columns.begin(), source.columns.end());
+		result.operands.insert(source.operands.begin(), source.operands.end());
+	}
+
+	//! The columns behind a column of the plan
+	const SourceColumns &Follow(const ColumnBinding &binding) {
+		auto entry = followed.find(binding);
+		if (entry != followed.end()) {
+			return entry->second;
+		}
+		auto &result = followed[binding];
+		auto source = sources.find(binding.table_index);
+		auto type = source == sources.end() ? LogicalOperatorType::LOGICAL_INVALID : source->second.get().type;
+		idx_t column = binding.column_index;
+		switch (type) {
+		case LogicalOperatorType::LOGICAL_PROJECTION: {
+			auto &expression = *source->second.get().expressions[column];
+			Follow(expression, false, result);
+			if (expression.IsFoldable()) {
+				// SQLite puts the constant of a subquery in place of its column
+				compared.insert(binding);
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_UNION:
+		case LogicalOperatorType::LOGICAL_EXCEPT:
+		case LogicalOperatorType::LOGICAL_INTERSECT:
+			for (auto &child : source->second.get().children) {
+				Add(Follow(child->GetColumnBindings()[column]), false, result);
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_CTE_REF: {
+			// SQLite moves no condition into a recursive CTE or into one that is MATERIALIZED
+			auto cte = sources.find(source->second.get().Cast<LogicalCTERef>().cte_index);
+			if (cte != sources.end() && cte->second.get().type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+			    cte->second.get().Cast<LogicalMaterializedCTE>().materialize !=
+			        CTEMaterialize::CTE_MATERIALIZE_ALWAYS) {
+				Add(Follow(cte->second.get().children[0]->GetColumnBindings()[column]), false, result);
+			}
+			break;
+		}
+		default:
+			break;
+		}
+		if (result.columns.empty()) {
+			// the column of a scan or of an aggregate or the result of a function, a column of its own
+			result.columns.insert(binding);
+		}
+		return result;
+	}
+
+	void Follow(const Expression &expr, bool is_operand, SourceColumns &result) {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			Add(Follow(expr.Cast<BoundColumnRefExpression>().Binding()), is_operand, result);
+			return;
+		}
+		if (BoundCastExpression::IsCast(expr)) {
+			auto &cast = expr.Cast<BoundFunctionExpression>();
+			is_operand = is_operand || !SQLiteIsSafeCast(BoundCastExpression::SourceType(cast), cast.GetReturnType());
+		} else if (expr.GetExpressionType() == ExpressionType::BOUND_FUNCTION &&
+		           !SQLiteIsWrittenAsArgument(context, expr.Cast<BoundFunctionExpression>())) {
+			is_operand = true;
+		}
+		ExpressionIterator::EnumerateChildren(expr,
+		                                      [&](const Expression &child) { Follow(child, is_operand, result); });
+	}
+
+	//! The columns behind one side of a comparison that the writer writes as a column
+	optional_ptr<const SourceColumns> GetColumns(const Expression &side) {
+		reference<const Expression> column(side);
+		for (auto argument = SQLiteGetWrittenArgument(context, side); argument;
+		     argument = SQLiteGetWrittenArgument(context, *argument)) {
+			column = *argument;
+		}
+		if (column.get().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return nullptr;
+		}
+		return &Follow(column.get().Cast<BoundColumnRefExpression>().Binding());
+	}
+
+	void CollectEqual(const Expression &left, const Expression &right) {
+		auto left_columns = GetColumns(left);
+		auto right_columns = GetColumns(right);
+		if (left_columns && right_columns) {
+			equal.emplace_back(*left_columns, *right_columns);
+		} else if (left_columns && right.IsFoldable()) {
+			compared.insert(left_columns->columns.begin(), left_columns->columns.end());
+		} else if (right_columns && left.IsFoldable()) {
+			compared.insert(right_columns->columns.begin(), right_columns->columns.end());
+		}
+	}
+
+	bool AddCompared(const SourceColumns &side, const SourceColumns &other) {
+		idx_t count = compared.size();
+		for (auto &column : side.columns) {
+			if (compared.count(column) > 0) {
+				compared.insert(other.columns.begin(), other.columns.end());
+				break;
+			}
+		}
+		return compared.size() > count;
+	}
+
+	//! Collects the equalities of an expression, = and IN with a single value
+	void CollectCompared(const Expression &expr) {
+		if (expr.GetExpressionType() == ExpressionType::COMPARE_EQUAL &&
+		    expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &comparison = expr.Cast<BoundFunctionExpression>();
+			CollectEqual(BoundComparisonExpression::Left(comparison), BoundComparisonExpression::Right(comparison));
+		} else if (expr.GetExpressionType() == ExpressionType::COMPARE_IN &&
+		           expr.Cast<BoundOperatorExpression>().GetChildren().size() == 2) {
+			auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+			CollectEqual(*children[0], *children[1]);
+		}
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CollectCompared(child); });
+	}
+
+	void CollectConditions(const LogicalOperator &op) {
+		// SQLite puts no constant into a HAVING clause, the filter above an aggregate
+		bool is_filter = op.type == LogicalOperatorType::LOGICAL_FILTER && skipped.get() != &op &&
+		                 op.children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+		bool is_join = op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		               op.type == LogicalOperatorType::LOGICAL_ANY_JOIN ||
+		               op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN;
+		if (is_filter || is_join) {
+			LogicalOperatorVisitor::EnumerateExpressions(op, [&](const unique_ptr<Expression> *expr) {
+				CollectCompared(**expr);
+				Follow(**expr, false, read);
+			});
+		}
+		// SQLite puts no constant into the subquery of an IN
+		if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		    op.Cast<LogicalComparisonJoin>().join_type != JoinType::MARK) {
+			for (auto &condition : op.Cast<LogicalComparisonJoin>().conditions) {
+				if (condition.IsComparison() && condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL) {
+					CollectEqual(condition.GetLHS(), condition.GetRHS());
+				}
+			}
+		}
+	}
+
+	ClientContext &context;
+	vector<reference<LogicalOperator>> operators;
+	//! The operators of the plan that produce columns, by their table index
+	unordered_map<TableIndex, reference<LogicalOperator>> sources;
+	column_binding_map_t<SourceColumns> followed;
+	//! The WHERE clause of an UPDATE or a DELETE of one table
+	optional_ptr<const LogicalOperator> skipped;
+	column_binding_set_t compared;
+	//! The columns of the two sides of the equalities between columns
+	vector<pair<reference<const SourceColumns>, reference<const SourceColumns>>> equal;
+	SourceColumns read;
+};
+
+void SQLiteSQLWriter::VerifyComparedColumns(ClientContext &context, const QueryNode &node, LogicalOperator &plan,
+                                            bool null_argument) {
+	// SQLite puts no constant into the WHERE clause of an UPDATE or a DELETE of one table
+	optional_ptr<const LogicalOperator> skipped;
+	if ((node.type == QueryNodeType::UPDATE_QUERY_NODE && !node.Cast<UpdateQueryNode>().from_table) ||
+	    (node.type == QueryNodeType::DELETE_QUERY_NODE && node.Cast<DeleteQueryNode>().using_clauses.empty())) {
+		skipped = &plan;
+		while (skipped->type != LogicalOperatorType::LOGICAL_FILTER && !skipped->children.empty()) {
+			// the statement stands behind the query of its CTE, and before its subqueries
+			bool is_cte = skipped->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE;
+			skipped = skipped->children[is_cte ? 1 : 0].get();
+		}
+	}
+	if (SQLiteComparedColumns(context, plan, skipped).ComputesComparedColumn(null_argument)) {
+		throw SQLitePushdownNotSupported("a function of a column that the query compares with a constant");
 	}
 }
 
@@ -3381,11 +3616,44 @@ string SQLiteSQLWriter::WriteAggregate(const FunctionExpression &func, const str
 	return result;
 }
 
+bool SQLiteSQLWriter::IsNullArgument(const ParsedExpression &expr) {
+	Value value;
+	if (SQLiteCapabilities::TryGetConstantValue(expr, value)) {
+		return value.IsNull();
+	}
+	if (!expr.IsScalar()) {
+		// with legacy_disable_null_type a probe query has no NULL type
+		return Settings::Get<LegacyDisableNullTypeSetting>(context) || InferType(expr).id() == LogicalTypeId::SQLNULL;
+	}
+	try {
+		// the query of a view has constants that are not folded
+		SelectNode probe;
+		probe.select_list.push_back(expr.Copy());
+		probe.from_table = make_uniq<EmptyTableRef>();
+		auto bound = Binder::CreateBinder(context)->Bind(probe);
+		auto &argument = *bound.plan->expressions[0];
+		return argument.IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, argument, value) &&
+		       value.IsNull();
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
 string SQLiteSQLWriter::WriteFunction(const FunctionExpression &func) {
 	auto &children = func.GetArguments();
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 	if (SQLiteCapabilities::IsAggregateFunction(name)) {
 		return WriteAggregate(func, name);
+	}
+	for (auto &child : children) {
+		if (!IsNullArgument(child.GetExpression())) {
+			continue;
+		}
+		if (func.HasSubquery()) {
+			// the plan that VerifyComparedColumns reads does not have the subquery with its conditions
+			throw SQLitePushdownNotSupported("a subquery in a function with a NULL argument");
+		}
+		null_argument = true;
 	}
 	string result;
 	if (TryWriteScalarFunction(func, name, children, result)) {
@@ -4298,12 +4566,6 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 	// a sum or cast in the select list of the result can be returned as text, unless the result is ordered by it
 	bool result_values = result_node.get() == &node && !SQLiteOrdersByResultValue(node);
 	result_node = nullptr;
-	if (node.where_clause) {
-		CollectComparedColumns(*node.where_clause, false);
-	}
-	if (node.from_table) {
-		CollectComparedColumns(*node.from_table);
-	}
 	if (node.qualify || SQLiteRequiresHavingFilter(node)) {
 		return WriteFilteredSelectNode(node);
 	}
@@ -4662,13 +4924,6 @@ string SQLiteSQLWriter::WriteDMLCondition(const string &condition) {
 string SQLiteSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 	auto &table = GetTargetTable(*node.table);
 	string result = WriteCTEMap(node.cte_map);
-	if (node.from_table) {
-		// SQLite runs an UPDATE with a FROM clause as a query
-		CollectComparedColumns(*node.from_table);
-		if (node.set_info->condition) {
-			CollectComparedColumns(*node.set_info->condition, false);
-		}
-	}
 	table_scopes.emplace_back();
 	table_scopes.back().push_back(node.table);
 	if (node.from_table) {
@@ -4700,13 +4955,6 @@ string SQLiteSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 string SQLiteSQLWriter::WriteDeleteNode(const DeleteQueryNode &node) {
 	auto &table = GetTargetTable(*node.table);
 	string result = WriteCTEMap(node.cte_map);
-	if (!node.using_clauses.empty() && node.condition) {
-		// the USING clause is written as a subquery with the condition
-		CollectComparedColumns(*node.condition, false);
-	}
-	for (auto &using_clause : node.using_clauses) {
-		CollectComparedColumns(*using_clause);
-	}
 	table_scopes.emplace_back();
 	table_scopes.back().push_back(node.table);
 	dml_target = &table;

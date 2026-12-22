@@ -1,0 +1,977 @@
+# name: test/sql/remote_pushdown/remote_pushdown_compared_columns.test
+# description: A compared column behind another name, or one that the writer converts, keeps a query in DuckDB
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_compared_columns.db' AS l (TYPE SQLITE)
+
+statement ok
+CREATE TABLE l.empty (d DOUBLE, i BIGINT, x VARCHAR)
+
+statement ok
+CREATE TABLE l.empty2 (d DOUBLE, i BIGINT, x VARCHAR)
+
+statement ok
+CREATE TABLE l.finite (d DOUBLE, i BIGINT, x VARCHAR)
+
+statement ok
+INSERT INTO l.finite VALUES (1.5, 1, '1'), (NULL, 2, '2'), (3.0, 3, '3'), (-4.0, 4, 'abc')
+
+statement ok
+CREATE VIEW l.renamed AS SELECT d AS v FROM l.empty WHERE d = -1
+
+statement ok
+CREATE VIEW l.computed AS SELECT sqrt(d) AS r, d FROM l.empty
+
+statement ok
+CREATE VIEW l.folded AS SELECT d FROM l.empty WHERE d = -1 AND (sqrt(d) + nullif(1, 1)) IS NULL
+
+statement ok
+CREATE VIEW l.unfolded AS SELECT d FROM l.finite WHERE i = 3 AND d * (1 + 1) > 5
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_compared_columns.db' AS s (TYPE SQLITE)
+
+# the compared column has another name outside its subquery, DuckDB executes the query
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d AS v FROM s.empty WHERE d = -1) q WHERE sqrt(v) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d AS v FROM s.empty WHERE sqrt(d) IS NULL) q WHERE -1 = v
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT w AS v FROM (SELECT d AS w FROM s.empty WHERE d IN (-1)) q1) q2
+WHERE sqrt(v) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT rowid AS r FROM s.empty WHERE rowid = -1) q WHERE sqrt(r) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# also through a CTE, a list of column aliases, a set operation and a view
+query II
+EXPLAIN WITH q AS (SELECT d AS v FROM s.empty WHERE d = -1) SELECT count(*) FROM q WHERE sqrt(v) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN WITH q(v) AS (SELECT d FROM s.empty WHERE d = -1) SELECT count(*) FROM q WHERE sqrt(v) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d FROM s.empty WHERE d = -1) q(v) WHERE sqrt(v) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT i AS v FROM s.finite UNION ALL SELECT d FROM s.empty WHERE d = -1) q
+WHERE sqrt(v) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.renamed WHERE sqrt(v) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# two names of one column, and a column that DuckDB converts to a wider type of numbers for the comparison
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d AS v, d AS w FROM s.empty) q WHERE v = -1 AND sqrt(w) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT i AS v FROM s.empty WHERE i = 3.0) q WHERE sqrt(v - 4) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# the function reads a column that a condition sets equal to the compared column
+query II
+EXPLAIN SELECT count(*) FROM s.empty a JOIN s.empty2 b ON a.d = b.d WHERE a.d = -1 AND sqrt(b.d) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.empty a, s.empty2 b WHERE a.d = b.d AND b.d = -1 AND sqrt(a.d) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.empty a, s.empty2 b, s.finite c
+WHERE b.d = c.d AND a.d = b.d AND a.d = -1 AND sqrt(c.d) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# the writer writes the unary plus, greatest of one value and the rounding of an integer as their argument
+query II
+EXPLAIN SELECT count(*) FROM (SELECT greatest(d) AS v FROM s.empty WHERE sqrt(d) IS NULL) q WHERE v = -1
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT +d AS v FROM s.empty WHERE sqrt(d) IS NULL) q WHERE v = -1
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT round(i) AS v FROM s.empty WHERE sqrt(i) IS NULL) q WHERE v = -1
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.empty WHERE round(i) = -1 AND sqrt(i) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# so with a number of digits that is not negative, with a negative one the rounding is a function
+query II
+EXPLAIN SELECT count(*) FROM (SELECT round(i, 0) AS v FROM s.empty WHERE sqrt(i) IS NULL) q WHERE v = -1
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.empty WHERE i = 9223372036854775807 AND round(i, -1) > 0
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# the columns stand in a CTE that a MATERIALIZED CTE reads
+query II
+EXPLAIN WITH q AS (SELECT d AS v FROM s.empty WHERE d = -1), r AS MATERIALIZED (SELECT v AS w FROM q
+WHERE sqrt(v) IS NULL) SELECT count(*) FROM r
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# the function has a NULL argument, DuckDB binds the function as NULL and SQLite computes it
+query II
+EXPLAIN SELECT count(*) FROM s.empty a JOIN s.finite b
+ON a.d = -1 AND (sqrt(a.d) + CAST(NULL AS DOUBLE)) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.empty WHERE d = -1 AND (sqrt(d) + nullif(1.5, 1.5)) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.empty WHERE d = -1 AND (sqrt(d) + CAST(NULL AS DOUBLE)) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT sqrt(d) + CAST(NULL AS DOUBLE) AS r, d FROM s.empty) q
+WHERE d = -1 AND r IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d, NULL AS n FROM s.empty) q
+WHERE d = -1 AND replace(CAST(sqrt(d) AS VARCHAR), n, 'z') IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE ((SELECT count(*) FROM s.empty WHERE d = -1 AND sqrt(d) IS NULL)
++ CAST(NULL AS BIGINT)) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# the query of a view is not folded, its function has an argument that DuckDB evaluates to NULL
+query II
+EXPLAIN SELECT count(*) FROM s.folded
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# an argument that DuckDB cannot fold is not evaluated
+statement ok
+CREATE SEQUENCE compared_columns_sequence
+
+statement ok
+CREATE VIEW s.sequence AS SELECT abs(nextval('compared_columns_sequence')) AS n
+
+query I
+SELECT nextval('compared_columns_sequence')
+----
+1
+
+statement ok
+DROP VIEW s.sequence
+
+# with legacy_disable_null_type the writer does not see the NULL type of a column
+statement ok
+SET legacy_disable_null_type = true
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d, NULL AS n FROM s.empty) q
+WHERE d = -1 AND substr(CAST(sqrt(d) AS VARCHAR), n) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+foreach db l s
+
+query I
+SELECT count(*) FROM (SELECT d, NULL AS n FROM {db}.empty) q
+WHERE d = -1 AND substr(CAST(sqrt(d) AS VARCHAR), n) IS NULL
+----
+0
+
+endloop
+
+statement ok
+RESET legacy_disable_null_type
+
+# the constant stands in the select list of a subquery
+query II
+EXPLAIN SELECT count(*) FROM s.empty a JOIN (SELECT 'abc' AS k FROM s.finite) b ON a.x = b.k
+WHERE CAST(a.x AS INTEGER) > 5
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT CAST(-1.0 AS DOUBLE) AS c FROM s.empty) q WHERE sqrt(c) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# the compared column is the result of an aggregate or a column of a recursive CTE
+query II
+EXPLAIN SELECT count(*) FROM (SELECT CAST(count(*) AS DOUBLE) AS v FROM s.empty) q WHERE v = -1 AND sqrt(v) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN WITH RECURSIVE r(v) AS (SELECT d FROM s.finite WHERE d = 3 UNION ALL SELECT v + 1 FROM r WHERE v < 5)
+SELECT count(*) FROM r WHERE v = -1 AND sqrt(v) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# the function stands in the condition of a join
+query II
+EXPLAIN SELECT count(*) FROM s.finite b JOIN (SELECT d AS v, d AS w FROM s.empty WHERE d = -1) a ON sqrt(a.w) = b.d
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d AS v, d AS w FROM s.empty WHERE d = -1) a JOIN s.finite b
+ON sqrt(a.w) + b.i > 0
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# the columns stand in a subquery of the condition of an outer join
+query II
+EXPLAIN SELECT count(*) FROM s.finite a LEFT JOIN s.finite b ON a.i = b.i AND EXISTS (SELECT 1 FROM
+(SELECT d AS v FROM s.empty WHERE d = -1) q WHERE sqrt(v) IS NULL)
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# the function stands in the select list of a subquery and a condition reads its result
+query II
+EXPLAIN SELECT count(*) FROM (SELECT sqrt(d) AS r, d FROM s.empty) q WHERE d = -1 AND r IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT sqrt(d), d FROM s.empty) q WHERE d = -1 AND "sqrt(d)" IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d, count(*) AS c FROM s.empty GROUP BY d) q WHERE d = -1 AND sqrt(d) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.computed WHERE d = -1 AND r IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT CAST(i AS INTEGER) AS n, i FROM s.empty) q WHERE i = 3000000000 AND n > 5
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE i IN (SELECT v FROM (SELECT d AS v FROM s.empty WHERE d = -1) q
+WHERE sqrt(v) IS NULL)
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE d > (SELECT count(*) FROM (SELECT d AS v FROM s.empty WHERE d = -1) q
+WHERE sqrt(v) IS NULL)
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# the writer converts the compared column itself
+query II
+EXPLAIN SELECT count(*) FROM s.empty WHERE x = 'abc' AND x
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.empty WHERE x = 'abc' AND x = 5
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.empty WHERE x = 'abc' AND CASE WHEN NOT x THEN true ELSE false END
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.empty a JOIN s.finite b ON a.x = 'abc' AND a.x IN (5, 6)
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT x AS y FROM s.empty WHERE x = 'abc') q WHERE y = 5
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# an UPDATE with a FROM clause, a DELETE with a USING clause and an INSERT of a query
+query II
+EXPLAIN UPDATE s.finite SET x = 'u' FROM (SELECT d AS v FROM s.empty WHERE d = -1) q WHERE sqrt(q.v) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN DELETE FROM s.finite USING s.empty q WHERE q.x = 'abc' AND q.x = 5
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN INSERT INTO s.empty2 (d) SELECT v FROM (SELECT d AS v FROM s.empty WHERE d = -1) q WHERE sqrt(v) IS NULL
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# an UPDATE and a DELETE of one table with the columns in a subquery
+query II
+EXPLAIN UPDATE s.finite SET x = 'u' WHERE i IN (SELECT v FROM (SELECT d AS v FROM s.empty WHERE d = -1) q
+WHERE sqrt(v) IS NULL)
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN DELETE FROM s.finite WHERE i IN (SELECT v FROM (SELECT d AS v FROM s.empty WHERE d = -1) q
+WHERE sqrt(v) IS NULL)
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# the WHERE clause of a DELETE of one table behind a CTE, and of an UPDATE that sets the result of a subquery
+query II
+EXPLAIN WITH q AS (SELECT 1) DELETE FROM s.finite WHERE d = -1 AND sqrt(d) IS NULL AND EXISTS (SELECT * FROM q)
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN UPDATE s.finite SET x = (SELECT max(x) FROM s.empty) WHERE d = -1 AND sqrt(d) IS NULL
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# subqueries that read their column several times are followed once each
+query II
+EXPLAIN SELECT count(*) FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT d AS v FROM s.finite WHERE d = 3
+) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10
+) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10
+) q LIMIT 10 ) q LIMIT 10) q WHERE sqrt(abs(v)) > 0
+----
+physical_plan	<!REGEX>:.*Sqlite Query.*
+
+# a conversion alone is pushed down, SQLite has no constant to put in its place
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE x = 5 AND x > '0'
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE x AND x <> 'abc'
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# so is a comparison of numbers of two types, which the writer does not convert
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE i = 3 AND i > d
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# a comparison with several values, SQLite puts none of them in place of the column
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d AS v FROM s.finite WHERE d IN (3, 4)) q WHERE sqrt(abs(v)) > 1
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# a function of another column, a function that no condition reads, and a renamed column without a function
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d AS v, x FROM s.finite WHERE x = 'abc') q WHERE sqrt(abs(v)) > 1
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(r) FROM (SELECT sqrt(abs(d)) AS r, d FROM s.finite) q WHERE d = 3
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(lower(x)) FROM (SELECT lower(x) AS x FROM s.finite WHERE x = 'abc') q
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d AS v FROM s.finite WHERE d = 3) q WHERE v > 0 AND v < 10
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# a function of the column of another scan of the table
+query II
+EXPLAIN SELECT count(*) FROM s.finite a JOIN s.finite b ON a.i = b.i WHERE a.d = 3 AND sqrt(abs(b.d)) > 1
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# the NULL of a CASE without ELSE
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE d = 3 AND CASE WHEN i > 2 THEN 1 END IS NOT NULL
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# an argument of a view that DuckDB evaluates to another value than NULL
+query II
+EXPLAIN SELECT count(*) FROM s.unfolded
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# a constant argument that is not NULL
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE i = 3 AND d * (1 + 1) > 5
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# a NULL argument in a query that compares no column with a constant
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE concat(x, NULL) = 'abc'
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# other functions of the column, which SQLite computes for each row
+query II
+EXPLAIN SELECT count(*) FROM (SELECT round(d) AS v FROM s.empty WHERE sqrt(d) IS NULL) q WHERE v = -1
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d + 0 AS v FROM s.empty WHERE sqrt(d) IS NULL) q WHERE v = -1
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# SQLite moves no condition into a MATERIALIZED CTE, and its references are tables of their own
+query II
+EXPLAIN WITH q AS MATERIALIZED (SELECT d AS v FROM s.empty WHERE d = -1) SELECT count(*) FROM q
+WHERE sqrt(v) IS NULL
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN WITH q AS MATERIALIZED (SELECT d AS a, d AS b FROM s.finite) SELECT count(*) FROM q x, q y
+WHERE x.a = 3 AND sqrt(abs(y.b)) > 1
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# SQLite puts no constant into the subquery of an IN and moves none across an aggregate
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE d = 3 AND d IN (SELECT i FROM s.finite WHERE sqrt(i) > 0)
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d AS g, count(*) AS c FROM s.empty WHERE d = -1 GROUP BY d) q
+WHERE sqrt(g) IS NULL
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# a number as a condition, which the writer does not convert
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE i = 3 AND i
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.finite WHERE d = 3 AND d
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# a comparison with a value that is no constant, and columns that a join compares by another comparison than =
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d AS v, i FROM s.finite) q WHERE v = i - 8 AND sqrt(abs(v)) > 0
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.empty a JOIN s.empty2 b ON a.d < b.d WHERE a.d = -1 AND sqrt(b.d) IS NULL
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# a comparison of two columns, and a compared column that a function returns
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d AS v, i FROM s.finite) q WHERE v = i AND sqrt(abs(v)) > 0
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT abs(d) AS r, d FROM s.finite) q WHERE r = 3 AND sqrt(abs(d)) > 1
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# the row id of a table beside a compared column
+query II
+EXPLAIN SELECT count(*) FROM (SELECT rowid AS r, d FROM s.finite) q WHERE d = 3 AND r > 0
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# SQLite puts no constant into a HAVING clause, below an aggregate or into a recursive CTE
+query II
+EXPLAIN SELECT v, count(*) FROM (SELECT d AS v FROM s.finite WHERE d = 3) q GROUP BY v HAVING sqrt(v) > 1
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT d AS g, count(*) AS c FROM s.empty GROUP BY d
+HAVING d = -1 AND sqrt(d) IS NULL) q
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT sum(sqrt(abs(d))) AS s, d FROM s.finite GROUP BY d) q WHERE d = 3 AND s > 0
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN WITH RECURSIVE r(v) AS (SELECT d FROM s.finite WHERE d = 3 UNION ALL SELECT v + 1 FROM r WHERE v < 5)
+SELECT count(*) FROM r WHERE sqrt(v) > 1
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+query II
+EXPLAIN WITH RECURSIVE r(v) AS (SELECT d FROM s.finite WHERE d = 3 UNION ALL SELECT v + 1 FROM r
+WHERE sqrt(v) > 1 AND v < 5) SELECT count(*) FROM r
+----
+physical_plan	<REGEX>:.*Sqlite Query.*
+
+# the results are the same with and without remote pushdown
+foreach db l s
+
+query I
+SELECT count(*) FROM (SELECT d AS v FROM {db}.empty WHERE d = -1) q WHERE sqrt(v) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT sqrt(d) AS r, d FROM {db}.empty) q WHERE d = -1 AND r IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty WHERE x = 'abc' AND x
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty WHERE x = 'abc' AND x = 5
+----
+0
+
+query I
+SELECT count(*) FROM {db}.renamed WHERE sqrt(v) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM {db}.computed WHERE d = -1 AND r IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT rowid AS r FROM {db}.empty WHERE rowid = -1) q WHERE sqrt(r) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (
+SELECT d AS v FROM {db}.finite WHERE d = 3
+) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10
+) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10 ) q LIMIT 10
+) q LIMIT 10 ) q LIMIT 10) q WHERE sqrt(abs(v)) > 0
+----
+1
+
+query I
+SELECT count(*) FROM {db}.finite a LEFT JOIN {db}.finite b ON a.i = b.i AND EXISTS (SELECT 1 FROM
+(SELECT d AS v FROM {db}.empty WHERE d = -1) q WHERE sqrt(v) IS NULL)
+----
+4
+
+query I
+SELECT count(*) FROM {db}.empty a JOIN {db}.empty2 b ON a.d = b.d WHERE a.d = -1 AND sqrt(b.d) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty a, {db}.empty2 b WHERE a.d = b.d AND b.d = -1 AND sqrt(a.d) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty a, {db}.empty2 b, {db}.finite c
+WHERE b.d = c.d AND a.d = b.d AND a.d = -1 AND sqrt(c.d) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT CAST(count(*) AS DOUBLE) AS v FROM {db}.empty) q WHERE v = -1 AND sqrt(v) IS NULL
+----
+0
+
+query I
+WITH RECURSIVE r(v) AS (SELECT d FROM {db}.finite WHERE d = 3 UNION ALL SELECT v + 1 FROM r WHERE v < 5)
+SELECT count(*) FROM r WHERE v = -1 AND sqrt(v) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty a JOIN (SELECT 'abc' AS k FROM {db}.finite) b ON a.x = b.k
+WHERE CAST(a.x AS INTEGER) > 5
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT CAST(-1.0 AS DOUBLE) AS c FROM {db}.empty) q WHERE sqrt(c) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT +d AS v FROM {db}.empty WHERE sqrt(d) IS NULL) q WHERE v = -1
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT round(i) AS v FROM {db}.empty WHERE sqrt(i) IS NULL) q WHERE v = -1
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty WHERE round(i) = -1 AND sqrt(i) IS NULL
+----
+0
+
+query I
+WITH q AS (SELECT d AS v FROM {db}.empty WHERE d = -1), r AS MATERIALIZED (SELECT v AS w FROM q
+WHERE sqrt(v) IS NULL) SELECT count(*) FROM r
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT round(i, 0) AS v FROM {db}.empty WHERE sqrt(i) IS NULL) q WHERE v = -1
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty WHERE i = 9223372036854775807 AND round(i, -1) > 0
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty WHERE d = -1 AND (sqrt(d) + CAST(NULL AS DOUBLE)) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT sqrt(d) + CAST(NULL AS DOUBLE) AS r, d FROM {db}.empty) q
+WHERE d = -1 AND r IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty a JOIN {db}.finite b
+ON a.d = -1 AND (sqrt(a.d) + CAST(NULL AS DOUBLE)) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM {db}.empty WHERE d = -1 AND (sqrt(d) + nullif(1.5, 1.5)) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT d, NULL AS n FROM {db}.empty) q
+WHERE d = -1 AND replace(CAST(sqrt(d) AS VARCHAR), n, 'z') IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM {db}.finite WHERE ((SELECT count(*) FROM {db}.empty WHERE d = -1 AND sqrt(d) IS NULL)
++ CAST(NULL AS BIGINT)) IS NULL
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT greatest(d) AS v FROM {db}.empty WHERE sqrt(d) IS NULL) q WHERE v = -1
+----
+0
+
+query I
+SELECT count(*) FROM {db}.folded
+----
+0
+
+query I
+SELECT count(*) FROM {db}.unfolded
+----
+1
+
+# no row has the value
+query I
+SELECT count(*) FROM (SELECT d AS v FROM {db}.finite WHERE d = -1) q WHERE sqrt(v) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT x AS y FROM {db}.finite WHERE x = 'none') q WHERE y = 5
+----
+0
+
+query I
+SELECT count(*) FROM {db}.finite WHERE i IN (SELECT v FROM (SELECT d AS v FROM {db}.empty WHERE d = -1) q
+WHERE sqrt(v) IS NULL)
+----
+0
+
+query I
+SELECT count(*) FROM {db}.finite WHERE d > (SELECT count(*) FROM (SELECT d AS v FROM {db}.empty WHERE d = -1) q
+WHERE sqrt(v) IS NULL)
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT d AS v, d AS w FROM {db}.empty) q WHERE v = -1 AND sqrt(w) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT i AS v FROM {db}.empty WHERE i = 3.0) q WHERE sqrt(v - 4) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM {db}.finite b JOIN (SELECT d AS v, d AS w FROM {db}.empty WHERE d = -1) a ON sqrt(a.w) = b.d
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT d AS v, d AS w FROM {db}.empty WHERE d = -1) a JOIN {db}.finite b
+ON sqrt(a.w) + b.i > 0
+----
+0
+
+# an UPDATE with a FROM clause, a DELETE with a USING clause and an INSERT of a query
+statement ok
+UPDATE {db}.finite SET x = 'u' FROM (SELECT d AS v FROM {db}.empty WHERE d = -1) q WHERE sqrt(q.v) IS NULL
+
+statement ok
+DELETE FROM {db}.finite USING {db}.empty q WHERE q.x = 'abc' AND q.x = 5
+
+statement ok
+INSERT INTO {db}.empty2 (d) SELECT v FROM (SELECT d AS v FROM {db}.empty WHERE d = -1) q WHERE sqrt(v) IS NULL
+
+statement ok
+UPDATE {db}.finite SET x = 'u' WHERE i IN (SELECT v FROM (SELECT d AS v FROM {db}.empty WHERE d = -1) q
+WHERE sqrt(v) IS NULL)
+
+statement ok
+DELETE FROM {db}.finite WHERE i IN (SELECT v FROM (SELECT d AS v FROM {db}.empty WHERE d = -1) q
+WHERE sqrt(v) IS NULL)
+
+statement ok
+WITH q AS (SELECT 1) DELETE FROM {db}.finite WHERE d = -1 AND sqrt(d) IS NULL AND EXISTS (SELECT * FROM q)
+
+statement ok
+UPDATE {db}.finite SET x = (SELECT max(x) FROM {db}.empty) WHERE d = -1 AND sqrt(d) IS NULL
+
+query III
+SELECT count(*), count(*) FILTER (WHERE x = 'u'), (SELECT count(*) FROM {db}.empty2) FROM {db}.finite
+----
+4	0	0
+
+# the queries that are pushed down
+query I
+SELECT count(*) FROM {db}.finite WHERE d = 3 AND CASE WHEN i > 2 THEN 1 END IS NOT NULL
+----
+1
+
+query I
+SELECT count(*) FROM {db}.finite WHERE i = 3 AND d * (1 + 1) > 5
+----
+1
+
+query I
+SELECT count(*) FROM {db}.finite WHERE concat(x, NULL) = 'abc'
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT round(d) AS v FROM {db}.empty WHERE sqrt(d) IS NULL) q WHERE v = -1
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT d + 0 AS v FROM {db}.empty WHERE sqrt(d) IS NULL) q WHERE v = -1
+----
+0
+
+query I
+WITH q AS MATERIALIZED (SELECT d AS v FROM {db}.empty WHERE d = -1) SELECT count(*) FROM q
+WHERE sqrt(v) IS NULL
+----
+0
+
+query I
+WITH q AS MATERIALIZED (SELECT d AS a, d AS b FROM {db}.finite) SELECT count(*) FROM q x, q y
+WHERE x.a = 3 AND sqrt(abs(y.b)) > 1
+----
+3
+
+query I
+SELECT count(*) FROM {db}.finite WHERE d = 3 AND d IN (SELECT i FROM {db}.finite WHERE sqrt(i) > 0)
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT d AS g, count(*) AS c FROM {db}.empty WHERE d = -1 GROUP BY d) q
+WHERE sqrt(g) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM {db}.finite WHERE i = 3 AND i
+----
+1
+
+query I
+SELECT count(*) FROM {db}.finite WHERE d = 3 AND d
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT d AS v, i FROM {db}.finite) q WHERE v = i - 8 AND sqrt(abs(v)) > 0
+----
+1
+
+query I
+SELECT count(*) FROM {db}.empty a JOIN {db}.empty2 b ON a.d < b.d WHERE a.d = -1 AND sqrt(b.d) IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT d AS v FROM {db}.finite WHERE d IN (3, 4)) q WHERE sqrt(abs(v)) > 1
+----
+1
+
+query I
+SELECT count(*) FROM {db}.empty WHERE x = 5 AND x > '0'
+----
+0
+
+query I
+SELECT count(*) FROM {db}.finite WHERE i = 3 AND i > d
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT CAST(i AS INTEGER) AS n, i FROM {db}.empty) q WHERE i = 3000000000 AND n > 5
+----
+0
+
+query I
+SELECT count(*) FROM {db}.finite a JOIN {db}.finite b ON a.i = b.i WHERE a.d = 3 AND sqrt(abs(b.d)) > 1
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT d AS v, i FROM {db}.finite) q WHERE v = i AND sqrt(abs(v)) > 0
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT abs(d) AS r, d FROM {db}.finite) q WHERE r = 3 AND sqrt(abs(d)) > 1
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT rowid AS r, d FROM {db}.finite) q WHERE d = 3 AND r > 0
+----
+1
+
+query II
+SELECT v, count(*) FROM (SELECT d AS v FROM {db}.finite WHERE d = 3) q GROUP BY v HAVING sqrt(v) > 1
+----
+3.0	1
+
+query I
+SELECT count(*) FROM (SELECT d AS v, x FROM {db}.finite WHERE x = 'abc') q WHERE sqrt(abs(v)) > 1
+----
+1
+
+query I
+SELECT count(r) FROM (SELECT sqrt(abs(d)) AS r, d FROM {db}.finite) q WHERE d = 3
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT d AS g, count(*) AS c FROM {db}.empty GROUP BY d
+HAVING d = -1 AND sqrt(d) IS NULL) q
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT sum(sqrt(abs(d))) AS s, d FROM {db}.finite GROUP BY d) q WHERE d = 3 AND s > 0
+----
+1
+
+query I
+WITH RECURSIVE r(v) AS (SELECT d FROM {db}.finite WHERE d = 3 UNION ALL SELECT v + 1 FROM r WHERE v < 5)
+SELECT count(*) FROM r WHERE sqrt(v) > 1
+----
+3
+
+query I
+WITH RECURSIVE r(v) AS (SELECT d FROM {db}.finite WHERE d = 3 UNION ALL SELECT v + 1 FROM r
+WHERE sqrt(v) > 1 AND v < 5) SELECT count(*) FROM r
+----
+3
+
+endloop

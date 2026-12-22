@@ -78,6 +78,8 @@ struct SQLiteWriterResult {
 	bool changed_rows = false;
 	//! Whether the statement modifies catalog entries (DDL) - the cached entries are cleared after executing it
 	bool clear_catalog_cache = false;
+	//! Whether the statement has a function with a NULL argument
+	bool null_argument = false;
 };
 
 //! Serializes a parsed query tree into SQLite SQL.
@@ -97,6 +99,9 @@ public:
 
 	//! Serialize a query node
 	static SQLiteWriterResult WriteQuery(ClientContext &context, SQLiteCatalog &catalog, QueryNode &node);
+	//! Throws if SQLite would compute a function for a constant that the bound plan compares a column with
+	static void VerifyComparedColumns(ClientContext &context, const QueryNode &node, LogicalOperator &plan,
+	                                  bool null_argument);
 	//! Serialize a (DDL) statement
 	static SQLiteWriterResult WriteStatement(ClientContext &context, SQLiteCatalog &catalog, SQLStatement &statement);
 
@@ -116,17 +121,13 @@ private:
 	string WriteViewRef(const BaseTableRef &ref, ViewCatalogEntry &view);
 	optional_ptr<SQLiteTableEntry> LookupTable(const QualifiedName &qualified_name);
 	bool IsCTEReference(const BaseTableRef &ref);
-	//! Collects the columns that an expression compares with a constant and those inside a function or a cast
-	void CollectComparedColumns(const ParsedExpression &expr, bool is_operand);
-	//! Collects them from the conditions of the joins of a table reference
-	void CollectComparedColumns(const TableRef &ref);
-	//! Throws if SQLite would compute a function for a constant that the query compares its column with
-	void VerifyComparedColumns();
 
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	//! As InferType, but throws if the type cannot be determined
 	LogicalType RequireType(const ParsedExpression &expr);
+	//! Whether an argument is NULL, DuckDB binds most functions with such an argument as NULL
+	bool IsNullArgument(const ParsedExpression &expr);
 	//! The type of a column of a base table of an enclosing query (e.g. a correlated reference)
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
 	//! The result types and names of a query (empty if they cannot be determined)
@@ -251,10 +252,6 @@ private:
 	vector<reference<const CommonTableExpressionMap>> cte_scopes;
 	//! The tables in scope at the current position in the query (e.g. the FROM clause of the enclosing SELECT)
 	vector<vector<reference<const unique_ptr<TableRef>>>> table_scopes;
-	//! The columns that the WHERE clauses and join conditions of the query compare with a constant
-	case_insensitive_set_t compared_columns;
-	//! The columns that they have inside a function, an operator or a cast
-	case_insensitive_set_t operand_columns;
 	//! Cache of inferred expression types
 	unordered_map<const ParsedExpression *, LogicalType> type_cache;
 	//! Cache of the result types and names of the queries, CTEs and VALUES lists of the written query
@@ -265,6 +262,8 @@ private:
 	//! Whether the query of a CREATE TABLE AS is written - its constructs must be translated whatever types they
 	//! operate on
 	bool create_table_as = false;
+	//! Whether a function with a NULL argument was written
+	bool null_argument = false;
 	//! Counter for generating aliases for unnamed subqueries
 	idx_t unnamed_subquery_index = 0;
 	//! The target table of the DML statement that is being written, the names it is bound to, and the scope of the
