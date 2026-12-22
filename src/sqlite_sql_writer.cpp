@@ -4305,18 +4305,7 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 }
 
 string SQLiteSQLWriter::WriteSetOperationChild(const QueryNode &node) {
-	bool inline_child = node.type == QueryNodeType::SELECT_NODE && node.cte_map.map.empty();
-	for (auto &modifier : node.modifiers) {
-		if (modifier->type != ResultModifierType::DISTINCT_MODIFIER) {
-			inline_child = false;
-		}
-	}
-	if (inline_child) {
-		return WriteQueryNode(node);
-	}
-	// the members of a compound SELECT cannot have an ORDER BY / LIMIT, and nested compound SELECTs would be
-	// evaluated left to right
-	return "SELECT * FROM (" + WriteQueryNode(node) + ")";
+	return SQLiteUtils::WriteCompoundSelectMember(node, WriteQueryNode(node));
 }
 
 unique_ptr<QueryNode> SQLiteSQLWriter::CastSetOperationChild(const QueryNode &node, const vector<LogicalType> &types) {

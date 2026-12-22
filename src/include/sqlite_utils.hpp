@@ -34,6 +34,10 @@ public:
 	static LogicalType ToSQLiteType(const LogicalType &input);
 	//! DuckDB ToString() operator name -> SQLite keyword, or nullptr if unchanged.
 	static const char *ToSQLiteOperator(const string &duckdb_operator);
+	//! Whether a query can be a member of a compound SELECT of SQLite as it is, without ORDER BY, LIMIT or CTEs
+	static bool IsCompoundSelectMember(const QueryNode &node);
+	//! The SQL of a query as a member of a compound SELECT of SQLite
+	static string WriteCompoundSelectMember(const QueryNode &node, const string &sql);
 	string ToSQLiteTypeAlias(const LogicalType &input);
 
 	static string EscapeQuotes(const string &text, char quote);

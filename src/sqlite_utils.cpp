@@ -8,6 +8,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
+#include "duckdb/parser/query_node.hpp"
 
 namespace duckdb {
 
@@ -77,6 +78,27 @@ const char *SQLiteUtils::ToSQLiteOperator(const string &duckdb_operator) {
 		return "NOT GLOB";
 	}
 	return nullptr;
+}
+
+bool SQLiteUtils::IsCompoundSelectMember(const QueryNode &node) {
+	if (node.type != QueryNodeType::SELECT_NODE || !node.cte_map.map.empty()) {
+		return false;
+	}
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type != ResultModifierType::DISTINCT_MODIFIER) {
+			return false;
+		}
+	}
+	return true;
+}
+
+string SQLiteUtils::WriteCompoundSelectMember(const QueryNode &node, const string &sql) {
+	if (IsCompoundSelectMember(node)) {
+		return sql;
+	}
+	// the members of a compound SELECT cannot have an ORDER BY / LIMIT, and nested compound SELECTs would be
+	// evaluated left to right
+	return "SELECT * FROM (" + sql + ")";
 }
 
 //! Whether the (lower case) declared type is TIME or TIME(p)
