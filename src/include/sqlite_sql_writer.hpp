@@ -47,6 +47,9 @@ struct CreateViewInfo;
 struct DropInfo;
 struct AlterInfo;
 
+//! Converts a LIKE pattern into a GLOB pattern, false if the pattern cannot be converted
+bool SQLiteLikeToGlob(const string &pattern, bool has_escape, char escape, string &result);
+
 //! Thrown by the writer when a construct turns out not to be translatable once its types are known - the query is
 //! then executed locally instead
 class SQLitePushdownNotSupported : public std::exception {

@@ -2297,8 +2297,7 @@ string SQLiteSQLWriter::WriteArithmetic(const FunctionExpression &func, const st
 	                                 right_type.ToString());
 }
 
-//! Convert a LIKE pattern into a GLOB pattern - returns false if the pattern cannot be converted
-static bool SQLiteLikeToGlob(const string &pattern, bool has_escape, char escape, string &result) {
+bool SQLiteLikeToGlob(const string &pattern, bool has_escape, char escape, string &result) {
 	result.clear();
 	for (idx_t i = 0; i < pattern.size(); i++) {
 		auto c = pattern[i];
@@ -5015,7 +5014,7 @@ void SQLiteSQLWriter::WriteCreateTable(CreateStatement &statement, SQLiteWriterR
 	}
 	// the same CREATE TABLE statement as a regular CREATE TABLE AS - which converts the column types
 	bound_info.on_conflict = OnCreateConflict::ERROR_ON_CONFLICT;
-	auto create_sql = GetCreateTableSQL(bound_info);
+	auto create_sql = GetCreateTableSQL(context, bound_info);
 	if (StringUtil::EndsWith(create_sql, ";")) {
 		create_sql = create_sql.substr(0, create_sql.size() - 1);
 	}
