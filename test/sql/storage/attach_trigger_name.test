@@ -1,0 +1,45 @@
+# name: test/sql/storage/attach_trigger_name.test
+# description: A trigger can have the name of a table, a view, an index or a CTE
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_trigger_name.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.orders (i INTEGER)
+
+foreach name orders_log orders_view orders_index numbers
+
+statement ok
+CALL sqlite_query('s', 'create trigger ${name} after insert on orders begin select 1; end')
+
+endloop
+
+statement error
+FROM s.orders_log
+----
+Table with name orders_log does not exist
+
+statement ok
+CREATE TABLE s.orders_log AS SELECT 42 AS i
+
+statement ok
+CREATE VIEW s.orders_view AS SELECT i + 1 AS i FROM s.orders_log
+
+statement ok
+CREATE INDEX orders_index ON s.main.orders_log(i)
+
+statement ok
+CREATE VIEW s.with_cte AS WITH numbers AS (SELECT i FROM s.orders_view) SELECT i + 1 AS i FROM numbers
+
+query III
+SELECT orders_log.i, orders_view.i, with_cte.i FROM s.orders_log, s.orders_view, s.with_cte
+----
+42	43	44
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's'
+----
+orders_index

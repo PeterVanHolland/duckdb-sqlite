@@ -301,8 +301,9 @@ vector<string> SQLiteDB::GetTables() {
 
 CatalogType SQLiteDB::GetEntryType(const string &name) {
 	SQLiteStatement stmt;
-	stmt = Prepare(StringUtil::Format("SELECT type FROM sqlite_master WHERE lower(name)=lower('%s');",
-	                                  SQLiteUtils::SanitizeString(name)));
+	stmt =
+	    Prepare(StringUtil::Format("SELECT type FROM sqlite_master WHERE type<>'trigger' AND lower(name)=lower('%s');",
+	                               SQLiteUtils::SanitizeString(name)));
 	while (stmt.Step()) {
 		auto type = stmt.GetValue<string>(0);
 		if (type == "table") {
@@ -320,8 +321,9 @@ CatalogType SQLiteDB::GetEntryType(const string &name) {
 
 void SQLiteDB::GetIndexInfo(const string &index_name, string &sql, string &table_name) {
 	SQLiteStatement stmt;
-	stmt = Prepare(StringUtil::Format("SELECT tbl_name, sql FROM sqlite_master WHERE lower(name)=lower('%s');",
-	                                  SQLiteUtils::SanitizeString(index_name)));
+	stmt = Prepare(
+	    StringUtil::Format("SELECT tbl_name, sql FROM sqlite_master WHERE type='index' AND lower(name)=lower('%s');",
+	                       SQLiteUtils::SanitizeString(index_name)));
 	while (stmt.Step()) {
 		table_name = stmt.GetValue<string>(0);
 		sql = stmt.GetValue<string>(1);
@@ -332,7 +334,7 @@ void SQLiteDB::GetIndexInfo(const string &index_name, string &sql, string &table
 
 void SQLiteDB::GetViewInfo(const string &view_name, string &sql) {
 	SQLiteStatement stmt;
-	stmt = Prepare(StringUtil::Format("SELECT sql FROM sqlite_master WHERE lower(name)=lower('%s');",
+	stmt = Prepare(StringUtil::Format("SELECT sql FROM sqlite_master WHERE type='view' AND lower(name)=lower('%s');",
 	                                  SQLiteUtils::SanitizeString(view_name)));
 	while (stmt.Step()) {
 		sql = stmt.GetValue<string>(0);
