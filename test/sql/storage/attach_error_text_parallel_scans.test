@@ -29,7 +29,7 @@ BEGIN
 statement error
 SELECT count(*) FROM (
 	SELECT x FROM sqlite_query('s',
-		'SELECT CASE WHEN i < ${threshold} THEN i ELSE abs(-9223372036854775807 - 1) END AS x FROM t')
+		'SELECT CASE WHEN i < {threshold} THEN i ELSE abs(-9223372036854775807 - 1) END AS x FROM t')
 	UNION ALL SELECT i FROM s.t WHERE i > 1
 	UNION ALL SELECT i FROM s.t WHERE i > 2
 	UNION ALL SELECT i FROM s.t WHERE i > 3
