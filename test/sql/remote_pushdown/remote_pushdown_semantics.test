@@ -709,7 +709,7 @@ CREATE VIEW s.rv AS SELECT sum(r) AS sr, avg(r) AS ar FROM s.nm
 query I
 SELECT * FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''rv''')
 ----
-CREATE VIEW "rv" AS SELECT sum("r") AS "sr", avg("r") AS "ar" FROM "nm"
+CREATE VIEW "rv" AS SELECT sum("r") AS "sr", avg("r") AS "ar" FROM "nm" /* DuckDB */
 
 query II
 SELECT * FROM s.rv

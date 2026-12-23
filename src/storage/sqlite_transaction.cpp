@@ -10,6 +10,7 @@
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -26,6 +27,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -37,14 +39,17 @@ namespace duckdb {
 class SQLiteViewEntry : public ViewCatalogEntry {
 public:
 	SQLiteViewEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateViewInfo &info, bool evaluated_by_sqlite,
-	                bool casts_to_other_types, bool has_repeated_names)
+	                bool casts_to_other_types, bool calls_user_functions, bool has_repeated_names)
 	    : ViewCatalogEntry(catalog, schema, info), evaluated_by_sqlite(evaluated_by_sqlite),
-	      casts_to_other_types(casts_to_other_types), has_repeated_names(has_repeated_names) {
+	      casts_to_other_types(casts_to_other_types), calls_user_functions(calls_user_functions),
+	      has_repeated_names(has_repeated_names) {
 	}
 
 	const bool evaluated_by_sqlite;
 	//! Whether DuckDB casts a value of the view to a type that SQLite does not have, SQLite casts it to a number
 	const bool casts_to_other_types;
+	//! Whether DuckDB calls a macro or another function of the user for the view
+	const bool calls_user_functions;
 	//! Whether the view has repeated columns, DuckDB and SQLite give them other names
 	const bool has_repeated_names;
 };
@@ -224,31 +229,6 @@ unique_ptr<CreateIndexInfo> FromCreateIndex(ClientContext &context, TableCatalog
 	return info;
 }
 
-//! Whether DuckDB can have written the SQL of a view, its versions print other spaces, quotes and parentheses
-static bool CanBeWrittenByDuckDB(const string &sql, CreateViewInfo &info) {
-	auto get_characters = [](string text) {
-		auto is_ignored = [](char c) {
-			return StringUtil::CharacterIsSpace(c) || c == '"' || c == '(' || c == ')';
-		};
-		text.erase(std::remove_if(text.begin(), text.end(), is_ignored), text.end());
-		std::sort(text.begin(), text.end());
-		return text;
-	};
-	auto printed = GetCreateViewSQL(info);
-	if (get_characters(sql) != get_characters(printed)) {
-		return false;
-	}
-	// DuckDB 1.x has no parentheses around a join, a prefix operator and a negated IN
-	static const vector<string> OPTIONAL_PARENTHESES = {"JOIN ", "(-", "(+", "(~", "(NOT ("};
-	auto required_count = std::count(printed.begin(), printed.end(), '(');
-	for (auto &token : Parser::Tokenize(printed)) {
-		for (auto &text : OPTIONAL_PARENTHESES) {
-			required_count -= printed.compare(token.start, text.size(), text) == 0;
-		}
-	}
-	return std::count(sql.begin(), sql.end(), '(') >= required_count;
-}
-
 //! SQLite reads a name in double quotes that it cannot find as a string, but not a name in backticks
 static string QuoteNamesWithBackticks(const string &sql) {
 	string result;
@@ -299,6 +279,35 @@ static bool IsPrintedValuesList(const TableRef &ref) {
 	       node.Cast<SelectNode>().from_table->type == TableReferenceType::EXPRESSION_LIST;
 }
 
+//! Whether DuckDB prints an expression in parentheses that other programs do not write
+static bool IsPrintedInParentheses(const ParsedExpression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BETWEEN:
+	case ExpressionClass::CASE:
+	case ExpressionClass::COMPARISON:
+	case ExpressionClass::CONJUNCTION:
+		return true;
+	case ExpressionClass::FUNCTION: {
+		// DuckDB 1.x has no parentheses around a prefix operator
+		auto &function = expr.Cast<FunctionExpression>();
+		return function.IsOperator() && function.GetArguments().size() > 1;
+	}
+	case ExpressionClass::OPERATOR:
+		switch (expr.GetExpressionType()) {
+		case ExpressionType::COMPARE_IN:
+		case ExpressionType::COMPARE_NOT_IN:
+		case ExpressionType::OPERATOR_NOT:
+		case ExpressionType::OPERATOR_IS_NULL:
+		case ExpressionType::OPERATOR_IS_NOT_NULL:
+			return true;
+		default:
+			return false;
+		}
+	default:
+		return false;
+	}
+}
+
 //! Finds out what a view reads and computes, to decide whether SQLite can evaluate it instead of DuckDB
 class SQLiteViewQuery {
 public:
@@ -310,8 +319,12 @@ public:
 	bool computes_values = false;
 	//! Whether the view casts a value to a type that SQLite does not have, SQLite casts it to a number
 	bool casts_to_other_types = false;
+	//! Whether the view calls a macro or another function of the user
+	bool calls_user_functions = false;
 	//! Whether DuckDB printed a VALUES list of the view
 	bool has_printed_values = false;
+	//! Whether the view has an expression that is written in another way for SQLite
+	bool has_duckdb_expressions = false;
 
 private:
 	void VisitNode(QueryNode &query);
@@ -342,6 +355,7 @@ SQLiteViewQuery::SQLiteViewQuery(ClientContext &context, SQLiteDB &db, SQLiteCat
 			reads_sqlite_view |= view.evaluated_by_sqlite;
 			computes_values |= !view.evaluated_by_sqlite || view.has_repeated_names;
 			casts_to_other_types |= view.casts_to_other_types;
+			calls_user_functions |= view.calls_user_functions;
 			for (auto &type : view.GetColumnInfo()->types) {
 				// SQLite compares the values as they are, DuckDB converts them to such a type first
 				computes_values |= type != LogicalType::VARCHAR;
@@ -397,11 +411,13 @@ void SQLiteViewQuery::VisitNode(QueryNode &query) {
 bool SQLiteViewQuery::IsBuiltinFunction(const QualifiedName &name, const case_insensitive_set_t &functions) {
 	EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, name);
 	auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+	calls_user_functions |= entry && !entry->internal;
 	return entry && entry->internal && functions.count(entry->name.GetIdentifierName()) > 0;
 }
 
 void SQLiteViewQuery::VisitExpression(ParsedExpression &expr) {
 	computes_values |= !capabilities.SupportsPushdown(expr);
+	has_duckdb_expressions |= IsPrintedInParentheses(expr);
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::COLUMN_REF:
 	case ExpressionClass::STAR:
@@ -425,6 +441,10 @@ void SQLiteViewQuery::VisitExpression(ParsedExpression &expr) {
 		auto &function = expr.Cast<FunctionExpression>();
 		computes_values |= !IsBuiltinFunction(function.GetQualifiedName(), FUNCTIONS) ||
 		                   function.GetArguments().size() > 1 || function.Filter();
+		// the format is the first argument for SQLite
+		has_duckdb_expressions |=
+		    function.FunctionName() == "strftime" && function.GetArguments().size() == 2 &&
+		    function.GetArguments()[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT;
 		break;
 	}
 	case ExpressionClass::WINDOW: {
@@ -447,10 +467,178 @@ void SQLiteViewQuery::VisitExpression(ParsedExpression &expr) {
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { VisitExpression(child); });
 }
 
+//! Get the place of each pair of parentheses of a view and a hash of what it encloses, without spaces and quotes
+static vector<hash_t> GetParentheses(const string &sql, bool skip_optional = false) {
+	struct Parentheses {
+		idx_t start;
+		hash_t content;
+		bool follows_not;
+		bool is_optional;
+	};
+	vector<hash_t> result;
+	vector<Parentheses> open(1);
+	idx_t position = 0;
+	string previous_token;
+	auto tokens = Parser::Tokenize(sql);
+	for (idx_t t = 0; t < tokens.size(); t++) {
+		auto end = t + 1 < tokens.size() ? tokens[t + 1].start : sql.size();
+		auto token = sql.substr(tokens[t].start, end - tokens[t].start);
+		StringUtil::Trim(token);
+		auto &current = open.back();
+		// DuckDB 1.x has no parentheses around a prefix operator, a join and a negated IN
+		if (token == "(") {
+			current.is_optional |= position == current.start + 1 &&
+			                       (previous_token == "-" || previous_token == "+" || previous_token == "~");
+			open.push_back({position, 0, previous_token == "NOT", false});
+		} else if (token == ")" && open.size() > 1) {
+			if (!skip_optional || !current.is_optional) {
+				result.push_back(current.start);
+				result.push_back(current.content);
+			}
+			open[open.size() - 2].content += current.content;
+			open.pop_back();
+		} else {
+			current.is_optional |= token == "JOIN" || (token == "IN" && current.follows_not);
+			for (auto c : token) {
+				if (c == '"' || StringUtil::CharacterIsSpace(c)) {
+					continue;
+				}
+				current.content += Hash(c);
+				// DuckDB 1.x prints the NOT of a negated IN behind the value
+				position += token == "NOT" ? 0 : 1;
+			}
+		}
+		previous_token = std::move(token);
+	}
+	result.push_back(open[0].content);
+	return result;
+}
+
+//! Whether DuckDB wrote the SQL of a view, its versions print other spaces, quotes and parentheses
+static bool IsWrittenByDuckDB(const string &sql, CreateViewInfo &info, const SQLiteViewQuery &query) {
+	if (query.has_printed_values || StringUtil::EndsWith(sql, DUCKDB_VIEW_COMMENT)) {
+		return true;
+	}
+	if (!query.has_duckdb_expressions) {
+		return false;
+	}
+	auto printed = GetCreateViewSQL(info);
+	auto parentheses = GetParentheses(sql);
+	return parentheses == GetParentheses(printed) || parentheses == GetParentheses(printed, true);
+}
+
+static void SetSQLiteOrder(vector<OrderByNode> &orders) {
+	for (auto &order : orders) {
+		if (order.type == OrderType::ORDER_DEFAULT) {
+			order.type = OrderType::ASCENDING;
+		}
+		if (order.null_order == OrderByNullType::ORDER_DEFAULT) {
+			auto is_ascending = order.type == OrderType::ASCENDING;
+			order.null_order = is_ascending ? OrderByNullType::NULLS_FIRST : OrderByNullType::NULLS_LAST;
+		}
+	}
+}
+
+static void SetSQLiteOrder(QueryNode &query);
+
+static void SetSQLiteOrder(ParsedExpression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::SUBQUERY:
+		SetSQLiteOrder(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node);
+		break;
+	case ExpressionClass::FUNCTION: {
+		auto &order = expr.Cast<FunctionExpression>().OrderByMutable();
+		if (order) {
+			SetSQLiteOrder(order->orders);
+		}
+		break;
+	}
+	case ExpressionClass::WINDOW:
+		SetSQLiteOrder(expr.Cast<WindowExpression>().OrderByMutable());
+		break;
+	default:
+		break;
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr, [](ParsedExpression &child) { SetSQLiteOrder(child); });
+}
+
+//! SQLite sorts NULL as the smallest value
+static void SetSQLiteOrder(QueryNode &query) {
+	auto visit_node = [](QueryNode &node) {
+		for (auto &modifier : node.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				SetSQLiteOrder(modifier->Cast<OrderModifier>().orders);
+			}
+		}
+	};
+	auto visit_expression = [](unique_ptr<ParsedExpression> &expr) {
+		auto name = expr->GetName();
+		SetSQLiteOrder(*expr);
+		if (expr->GetName() != name) {
+			// a column without an alias has its expression as the name
+			expr->SetAlias(name);
+		}
+	};
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    query, visit_expression, [](TableRef &) {}, visit_node);
+}
+
+//! Get the program that SQLite compiles a query to, empty if it cannot prepare the query
+static vector<string> GetProgram(SQLiteDB &db, const string &sql) {
+	vector<string> program;
+	SQLiteStatement stmt;
+	if (!db.TryPrepare("EXPLAIN " + sql, stmt)) {
+		return program;
+	}
+	while (stmt.Step()) {
+		auto instruction = stmt.GetValue<string>(1);
+		// the fourth operand of this instruction has the number of a subquery
+		idx_t operands_end = instruction == "BeginSubrtn" ? 5 : 7;
+		for (idx_t c = 2; c < operands_end; c++) {
+			if (stmt.GetType(c) != SQLITE_NULL) {
+				instruction += " " + to_string(c) + "=" + stmt.GetValue<string>(c);
+			}
+		}
+		program.push_back(std::move(instruction));
+	}
+	return program;
+}
+
+//! Whether a view has the same rows for DuckDB and SQLite, which compiles both queries to the same program then
+static bool HasSameRows(ClientContext &context, SQLiteCatalog &catalog, SQLiteDB &db, const string &view_sql,
+                        const CreateViewInfo &info) {
+	if (!catalog.HasUTF8Encoding(context) || !Settings::Get<DefaultCollationSetting>(context).empty()) {
+		// DuckDB compares strings in another way
+		return false;
+	}
+	auto node = info.query->node->Copy();
+	SQLiteSQLWriter::ComparedView view;
+	auto get_program = [&](const string &collation) {
+		view = SQLiteSQLWriter::ComparedView();
+		view.collation = collation;
+		auto sql = SQLiteSQLWriter::WriteViewQuery(context, catalog, *node, view);
+		string error;
+		return !sql.empty() && db.TryPrepareStrict(sql, error) ? GetProgram(db, sql) : vector<string>();
+	};
+	auto program = get_program("");
+	if (program.empty() || program != GetProgram(db, view_sql)) {
+		return false;
+	}
+	if (!view.has_other_comparison) {
+		return true;
+	}
+	// the collation of a column only changes the program if the view compares the column
+	program = get_program("BINARY");
+	return !program.empty() && program == get_program("RTRIM");
+}
+
 //! Whether DuckDB computes a date that is a number in SQLite
-static bool ComputesDates(const Expression &expr) {
+static bool ComputesDates(const Expression &expr, bool is_compared = false) {
 	bool result = false;
-	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { result |= ComputesDates(child); });
+	auto is_comparison =
+	    BoundComparisonExpression::IsComparison(expr) || expr.GetExpressionType() == ExpressionType::COMPARE_IN;
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { result |= ComputesDates(child, is_comparison); });
 	if (result || !expr.GetReturnType().IsTemporal()) {
 		return result;
 	}
@@ -466,7 +654,7 @@ static bool ComputesDates(const Expression &expr) {
 		if (BoundCastExpression::IsCast(function)) {
 			// a set operation casts the numbers that it combines with dates
 			auto source_type = BoundCastExpression::SourceType(function);
-			return source_type.IsNumeric() || source_type.id() == LogicalTypeId::BOOLEAN;
+			return !is_compared && (source_type.IsNumeric() || source_type.id() == LogicalTypeId::BOOLEAN);
 		}
 		return function.Function().GetName() == "+" || function.Function().GetName() == "-";
 	}
@@ -477,8 +665,9 @@ static bool ComputesDates(const Expression &expr) {
 
 static bool ComputesDates(const LogicalOperator &op) {
 	bool result = false;
+	auto is_join = op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
 	LogicalOperatorVisitor::EnumerateExpressions(
-	    op, [&](const unique_ptr<Expression> *expr) { result |= ComputesDates(**expr); });
+	    op, [&](const unique_ptr<Expression> *expr) { result |= ComputesDates(**expr, is_join); });
 	for (auto &child : op.children) {
 		result |= ComputesDates(*child);
 	}
@@ -493,8 +682,35 @@ static bool HasCorrelatedSubquery(const LogicalOperator &op) {
 	return result;
 }
 
+//! Get the type of a column that SQLite computes for a view of another program
+static LogicalType GetComputedType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::SQLNULL:
+		return type;
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+		return LogicalType::BIGINT;
+	case LogicalTypeId::DECIMAL:
+		return LogicalType::DOUBLE;
+	case LogicalTypeId::TIMESTAMP_TZ:
+		// SQLite has the current time in UTC
+		return LogicalType::TIMESTAMP;
+	case LogicalTypeId::TIME_TZ:
+		return LogicalType::TIME;
+	default:
+		// SQLite has numbers of 8 bytes and no type for JSON, a list of max(a, 2) or the row of a table
+		return SQLiteUtils::ToSQLiteType(type);
+	}
+}
+
 //! Get the arguments of sqlite_query that keep the names and the types of the columns of a view
-static bool TryGetColumnArguments(SQLiteStatement &stmt, const CreateViewInfo &info, string &arguments) {
+static bool TryGetColumnArguments(SQLiteStatement &stmt, const CreateViewInfo &info, bool written_by_duckdb,
+                                  string &arguments) {
 	if (stmt.GetColumnCount() != info.types.size()) {
 		return false;
 	}
@@ -502,7 +718,7 @@ static bool TryGetColumnArguments(SQLiteStatement &stmt, const CreateViewInfo &i
 	vector<string> column_types;
 	vector<string> column_names;
 	for (idx_t c = 0; c < info.types.size(); c++) {
-		auto &type = info.types[c];
+		auto type = written_by_duckdb ? info.types[c] : GetComputedType(info.types[c]);
 		switch (type.id()) {
 		case LogicalTypeId::DATE:
 		case LogicalTypeId::TIME:
@@ -529,11 +745,23 @@ static bool TryGetColumnArguments(SQLiteStatement &stmt, const CreateViewInfo &i
 static bool TryEvaluateInSQLite(ClientContext &context, SQLiteCatalog &catalog, SQLiteDB &db,
                                 const SQLiteViewQuery &query, const string &sql, const string &view_sql,
                                 CreateViewInfo &info, string &arguments) {
-	if (!query.reads_sqlite_view || query.casts_to_other_types) {
+	auto written_by_duckdb = IsWrittenByDuckDB(sql, info, query);
+	if (written_by_duckdb && !query.reads_sqlite_view) {
 		return false;
 	}
 	SQLiteStatement stmt;
-	auto written_by_duckdb = query.has_printed_values || CanBeWrittenByDuckDB(sql, info);
+	if (!db.TryPrepare(view_sql, stmt)) {
+		return false;
+	}
+	if (!written_by_duckdb) {
+		SetSQLiteOrder(*info.query->node);
+	}
+	if (query.casts_to_other_types) {
+		return false;
+	}
+	if (!query.reads_sqlite_view && !query.calls_user_functions && HasSameRows(context, catalog, db, view_sql, info)) {
+		return false;
+	}
 	if (written_by_duckdb) {
 		if (query.computes_values) {
 			return false;
@@ -543,12 +771,12 @@ static bool TryEvaluateInSQLite(ClientContext &context, SQLiteCatalog &catalog, 
 			// a view does not read a temporary table with this name
 			table.SetQualifiedName(QualifiedName::FromCatalogSchema(DEFAULT_SCHEMA, {}, table.Table()));
 		});
-		if (!db.TryPrepare(QuoteNamesWithBackticks(node->ToString()), stmt)) {
+		SQLiteStatement printed_stmt;
+		if (!db.TryPrepare(QuoteNamesWithBackticks(node->ToString()), printed_stmt)) {
 			return false;
 		}
-		stmt.Close();
 	}
-	if (!db.TryPrepare(view_sql, stmt) || !TryGetColumnArguments(stmt, info, arguments)) {
+	if (!TryGetColumnArguments(stmt, info, written_by_duckdb, arguments)) {
 		return false;
 	}
 	auto statement = info.query->Copy();
@@ -584,10 +812,8 @@ optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &con
 		auto table = make_uniq<SQLiteTableEntry>(sqlite_catalog, sqlite_catalog.GetMainSchema(), info, all_varchar,
 		                                         std::move(utf8_text_affinity), std::move(shape));
 		if (sqlite_catalog.options.remote_pushdown) {
-			// only the SQL that remote pushdown generates depends on these - the indexes are read when it needs them
-			table->binary_collation = GetDB(context).GetBinaryCollation(entry_name, table->GetColumns());
-			table->real_affinity = GetDB(context).GetRealAffinity(entry_name, table->GetColumns());
-			table->has_pushdown_info = true;
+			// the SQL of remote pushdown depends on these, the indexes are read when it needs them
+			table->LoadPushdownInfo(GetDB(context));
 		}
 		result = std::move(table);
 		break;
@@ -607,6 +833,7 @@ optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &con
 		string arguments;
 		bool evaluated_by_sqlite = !view_info;
 		bool casts_to_other_types = false;
+		bool calls_user_functions = false;
 		bool has_repeated_names = false;
 		if (view_info) {
 			// DuckDB would compare the numbers of a view that SQLite evaluates as text
@@ -614,6 +841,7 @@ optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &con
 			evaluated_by_sqlite =
 			    TryEvaluateInSQLite(context, sqlite_catalog, sqlite_db, query, sql, view_sql, *view_info, arguments);
 			casts_to_other_types = query.casts_to_other_types;
+			calls_user_functions = query.calls_user_functions;
 			has_repeated_names = HasRepeatedNames(view_info->names, view_info->aliases);
 		}
 		if (evaluated_by_sqlite) {
@@ -623,8 +851,9 @@ optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &con
 			view_info = CreateViewInfo::FromCreateView(context, sqlite_catalog.GetMainSchema(), view_def);
 		}
 		view_info->internal = false;
-		result = make_uniq<SQLiteViewEntry>(sqlite_catalog, sqlite_catalog.GetMainSchema(), *view_info,
-		                                    evaluated_by_sqlite, casts_to_other_types, has_repeated_names);
+		result =
+		    make_uniq<SQLiteViewEntry>(sqlite_catalog, sqlite_catalog.GetMainSchema(), *view_info, evaluated_by_sqlite,
+		                               casts_to_other_types, calls_user_functions, has_repeated_names);
 		break;
 	}
 	case CatalogType::INDEX_ENTRY: {

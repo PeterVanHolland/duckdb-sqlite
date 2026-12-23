@@ -47,7 +47,17 @@ SELECT opens FROM opening_hours;
 -- 09:30:00.5
 ```
 
-DuckDB reads a view with the SQL that the file stores. When DuckDB cannot bind that SQL, for example because it calls a function that only SQLite has, SQLite evaluates the view and all its columns are `VARCHAR`. SQLite also evaluates a view over such a view, because DuckDB would compare its numbers as text. The columns then keep the names and types that DuckDB gives them, and the view sorts and compares by the rules of SQLite, which puts `NULL` first in ascending order and uses the collation of a column. DuckDB still evaluates a view that SQLite cannot run, a view with a date that SQLite would compute as a number (`d + 1`, `avg(d)`), a view with a cast to a type that SQLite does not have (`CAST(d AS DATE)`), and a view that DuckDB can have written, unless the views that it reads have only `VARCHAR` columns and it only sorts, groups, counts or ranks their rows or takes the `min` or `max`.
+A view that another program stored in the file has the rows that SQLite gives it, also when it reads a view that DuckDB created. SQLite divides integers without a remainder, ignores the case of ASCII letters in `LIKE`, compares a column by its collation and sorts `NULL` first in ascending order. DuckDB evaluates such a view itself if its SQL has the same meaning in both systems. A few values can still differ from those of SQLite:
+
+- DuckDB reads the tables like a scan does. A unix timestamp or a text like `2024-1-2` or `10000-01-01` in a `DATE` column is a date and an integer in a `NUMERIC` column is a `DOUBLE`.
+- An integer above 2^53 is rounded when it is converted to a `DOUBLE` or compared with one.
+- The sum or average of `DOUBLE` values can differ in the last digits, and `inf - inf` is `NaN` instead of `NULL`.
+- String functions and `GLOB` do not stop at a NUL byte.
+- A scalar subquery with more than one row or an overflow in integer arithmetic raises an error.
+
+SQLite evaluates every other view of another program, which takes longer for a large table because DuckDB then reads all rows of the view from a single thread. The columns keep the names and types that DuckDB gives them, except that small and unsigned integers are `BIGINT`, `FLOAT` and `DECIMAL` are `DOUBLE`, `CURRENT_TIMESTAMP` is a `TIMESTAMP` in UTC and types that SQLite does not have, like JSON, `INTERVAL` and nested types, are `VARCHAR`. When DuckDB cannot bind the SQL, for example because it calls a function that only SQLite has, all columns are `VARCHAR`. DuckDB still evaluates a view that only DuckDB can run, a view with `*` over a table with generated columns, which DuckDB does not read, a view with a date that SQLite would compute as a number (`d + 1`, `avg(d)`) and a view with a cast to a type that SQLite does not have (`CAST(d AS DATE)`).
+
+A view that DuckDB creates ends with the comment `/* DuckDB */`. DuckDB evaluates it by its own rules, unless the views that it reads have only `VARCHAR` columns because SQLite evaluates them and it only sorts, groups, counts or ranks their rows or takes the `min` or `max`. Earlier versions did not write the comment. Their views are recognized by the parentheses that DuckDB prints, as in `(a / b)`. A view without them, such as `SELECT round(a, -1) FROM t`, is read like a view of another program until `CREATE OR REPLACE VIEW` stores it again. With [remote pushdown](#remote-pushdown), a query with a view that SQLite evaluates is not pushed down, and a `CREATE TABLE ... AS` with such a view raises an error.
 
 ## Opening SQLite Databases Directly
 

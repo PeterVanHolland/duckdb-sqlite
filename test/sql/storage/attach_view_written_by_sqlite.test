@@ -399,7 +399,7 @@ CALL sqlite_query('s', 'CREATE VIEW old_cast AS SELECT max(CAST("d" AS "DATE")) 
 statement ok
 CALL sqlite_query('s',
 	'CREATE VIEW old_prefix AS SELECT min(-(CAST(t AS "DOUBLE"))) AS x, max(+(CAST(t AS "DOUBLE"))) AS y, max(~(1)) AS z
-	 FROM sums')
+	 FROM sums WHERE (g IS NOT NULL)')
 
 statement ok
 CALL sqlite_query('s', 'CREATE VIEW old_not_in AS SELECT g FROM sums WHERE ((g NOT IN (''p'', ''q'')) OR (g IS NULL))')
@@ -474,6 +474,7 @@ listed
 max_quoted
 maximum
 named
+old_cte
 quoted
 ranks
 repeated

@@ -30,8 +30,8 @@ public:
 	//! The column of the INTEGER PRIMARY KEY, which is an alias of the row id - empty if there is none
 	string integer_primary_key;
 
-	//! The metadata that is only used by remote pushdown - it is only read from SQLite (has_pushdown_info) for
-	//! databases attached with sqlite_enable_remote_pushdown
+	//! The metadata that only the SQL writer uses, it is read for databases attached with
+	//! sqlite_enable_remote_pushdown and for the tables of a view that another program wrote
 	bool has_pushdown_info = false;
 	//! Whether each column compares strings with the BINARY collation
 	vector<bool> binary_collation;
@@ -41,6 +41,8 @@ public:
 	bool generated_columns = false;
 
 public:
+	void LoadPushdownInfo(SQLiteDB &db);
+
 	const ColumnList &GetColumns() const override;
 
 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, column_t column_id) override;

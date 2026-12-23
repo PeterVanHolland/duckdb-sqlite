@@ -437,7 +437,7 @@ CREATE VIEW s.rj AS SELECT a.v, b.w FROM s.a RIGHT JOIN s.b ON a.i = b.i
 query I
 SELECT * FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''rj''')
 ----
-CREATE VIEW "rj" AS SELECT "a"."v", "b"."w" FROM ("a" RIGHT JOIN "b" ON ("a"."i" = "b"."i"))
+CREATE VIEW "rj" AS SELECT "a"."v", "b"."w" FROM ("a" RIGHT JOIN "b" ON ("a"."i" = "b"."i")) /* DuckDB */
 
 foreach db l s
 
@@ -459,7 +459,7 @@ CREATE VIEW s.fj AS SELECT a.v, b.w FROM s.a FULL JOIN s.b ON a.i = b.i
 query I
 SELECT * FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''fj''')
 ----
-CREATE VIEW "fj" AS SELECT "a"."v", "b"."w" FROM ("a" FULL JOIN "b" ON ("a"."i" = "b"."i"))
+CREATE VIEW "fj" AS SELECT "a"."v", "b"."w" FROM ("a" FULL JOIN "b" ON ("a"."i" = "b"."i")) /* DuckDB */
 
 foreach db l s
 

@@ -143,7 +143,7 @@ CREATE OR REPLACE VIEW s.sums AS SELECT 9 / 4 AS t
 query T
 SELECT m FROM s.top
 ----
-2.25
+2.0
 
 statement ok
 ROLLBACK

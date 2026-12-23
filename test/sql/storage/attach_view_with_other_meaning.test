@@ -1,0 +1,914 @@
+# name: test/sql/storage/attach_view_with_other_meaning.test
+# description: A view that another program wrote has the rows that SQLite gives it
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_view_with_other_meaning.db' AS s (TYPE SQLITE)
+
+statement ok
+CALL sqlite_query('s', 'CREATE TABLE t (id INTEGER, a INTEGER, x REAL, m DECIMAL(10,2), g TEXT, n TEXT COLLATE NOCASE,
+	u, d DATE, ts TIMESTAMP)')
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO t VALUES
+	(1, 7, 2.5, 5, ''Apple'', ''a'', ''5'', ''2024-01-02'', ''2024-01-02 00:00:00''),
+	(2, NULL, -1.0, 7.5, ''apricot'', ''A'', 5, ''2024-02-03'', ''2024-02-03 04:05:06''),
+	(3, -7, 3.0, 4, ''Ähre'', ''b'', NULL, NULL, NULL)')
+
+# SQLite evaluates a view with another meaning in DuckDB
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW divided AS SELECT id, a / 2 AS q FROM t')
+
+query IR
+FROM s.divided
+----
+1	3.0
+2	NULL
+3	-3.0
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW divided_decimal AS SELECT m / 2 AS q FROM t')
+
+query R
+FROM s.divided_decimal
+----
+2.0
+3.75
+2.0
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW liked AS SELECT id FROM t WHERE g LIKE ''a%''')
+
+query I
+FROM s.liked
+----
+1
+2
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW grouped AS SELECT count(*) AS n FROM t GROUP BY n')
+
+query I
+FROM s.grouped
+----
+2
+1
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW untyped AS SELECT count(*) AS n FROM t GROUP BY u')
+
+query I
+FROM s.untyped
+----
+1
+1
+1
+
+statement ok
+CALL sqlite_query('s', 'CREATE TABLE untyped_numbers (v)')
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO untyped_numbers VALUES (9), (10)')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW largest AS
+	SELECT CASE WHEN v IS NOT NULL THEN v END AS v FROM untyped_numbers ORDER BY 1 DESC LIMIT 1')
+
+query T
+FROM s.largest
+----
+10
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW functions AS
+	SELECT cast(x AS INTEGER) AS i, upper(g) AS u, round(a, -1) AS r, typeof(a) AS t FROM t')
+
+query ITRT
+FROM s.functions
+----
+2	APPLE	7.0	integer
+-1	APRICOT	NULL	null
+3	ÄHRE	-7.0	integer
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW without_separator AS SELECT group_concat(g, NULL) AS l FROM t')
+
+query T
+FROM s.without_separator
+----
+AppleapricotÄhre
+
+statement ok
+CALL sqlite_query('s', 'CREATE TABLE padded (v TEXT, c TIME)')
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO padded VALUES (char(160) || ''a'', ''10:00:00'')')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW trimmed AS SELECT trim(v) AS v, c FROM padded')
+
+query ITT
+SELECT length(v), c, typeof(c) FROM s.trimmed
+----
+2	10:00:00	TIME
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW until AS SELECT id FROM t WHERE ts <= ''2024-01-02'' OR ts > ''2024-02-03''')
+
+query I
+FROM s.until
+----
+2
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW above AS SELECT id FROM t WHERE id > 0.99999999999999999')
+
+query I
+FROM s.above
+----
+2
+3
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW larger AS SELECT max(a, 3) AS m FROM t')
+
+query T
+FROM s.larger
+----
+7
+NULL
+3
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW seconds AS
+	SELECT strftime(''%f'', ts) AS s, ts, (SELECT sum(id) FROM t) AS n FROM t WHERE id = 2')
+
+query TTITT
+SELECT s, ts, n, typeof(ts), typeof(n) FROM s.seconds
+----
+06.000	2024-02-03 04:05:06	6	TIMESTAMP	HUGEINT
+
+# the numbers of SQLite have 8 bytes
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW product AS
+	SELECT (CASE WHEN a > 0 THEN 100000 ELSE 0 END) * 100000 AS p FROM t WHERE id = 1')
+
+query I
+FROM s.product
+----
+10000000000
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW types AS
+	SELECT cast(x * 10000000000 AS INTEGER) AS i, cast(a * 100 AS UTINYINT) AS n, cast(-a AS UBIGINT) AS u,
+	cast(x AS REAL) AS r, cast(x / 3 AS DECIMAL(10,2)) AS m, json_extract(''["a"]'', ''$[0]'') AS j FROM t
+	WHERE id = 1')
+
+query IIIRRT
+FROM s.types
+----
+25000000000	700	-7	2.5	0.8333333333333334	a
+
+query TTTTTT
+SELECT typeof(i), typeof(n), typeof(u), typeof(r), typeof(m), typeof(j) FROM s.types
+----
+BIGINT	BIGINT	BIGINT	DOUBLE	DOUBLE	VARCHAR
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW stamped AS
+	SELECT a / 2 AS q, current_timestamp AS t, current_time AS c, ts - d AS i FROM t WHERE id = 1')
+
+query RTTTT
+SELECT q, typeof(t), typeof(c), i, typeof(i) FROM s.stamped WHERE t > '2026-01-01'
+----
+3.0	TIMESTAMP	TIME	0	VARCHAR
+
+# a value that the type cannot represent is not rounded
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW mixed AS SELECT CASE WHEN a > 0 THEN a ELSE ''2.5'' END AS a FROM t')
+
+statement error
+FROM s.mixed
+----
+Invalid type in column "a": column was declared as integer, found "2.5" of type "text" instead.
+
+# DuckDB evaluates a view with the same meaning
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW filtered AS SELECT id, a * 2 AS a, x / 2 AS h, a / 2.0 AS q, g || a AS k FROM t
+	WHERE (a > 0 AND x < 10 AND g <> ''b'') OR (a > 0 AND g = ''b'')')
+
+query IIRRT
+FROM s.filtered
+----
+1	14	1.25	3.5	Apple7
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW monthly AS SELECT strftime(''%Y-%m'', d) AS month, count(*) AS n, sum(x) AS s,
+	sum(x > 0) AS p, avg(a) AS a FROM t GROUP BY month')
+
+query TIRIR
+FROM s.monthly ORDER BY month
+----
+2024-01	1	2.5	1	7.0
+2024-02	1	-1.0	0	NULL
+NULL	1	3.0	1	-7.0
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW daily AS
+	SELECT date(ts) AS day FROM t WHERE ts >= ''2024-01-02'' AND ts < ''2024-02-03''')
+
+query T
+FROM s.daily
+----
+2024-01-02
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW subqueries AS
+	SELECT id, n, m, u, n || g AS k, (SELECT o.x FROM t AS o WHERE o.id = 2) AS x FROM t
+	WHERE EXISTS (SELECT 1 FROM t AS o WHERE o.a = t.a) AND id IN (SELECT o.id FROM t AS o WHERE o.x > 2)')
+
+query ITRTR
+SELECT id, n, m, k, x FROM s.subqueries ORDER BY id
+----
+1	a	5.0	aApple	-1.0
+3	b	4.0	bÄhre	-1.0
+
+# with the order of SQLite, which sorts NULL as the smallest value
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW ordered AS SELECT id, row_number() OVER (ORDER BY a) + 1 AS r,
+	(SELECT o.id FROM t AS o ORDER BY o.a LIMIT 1) AS m FROM t ORDER BY a LIMIT 2')
+
+query III
+FROM s.ordered
+----
+2	2	2
+3	3	2
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW numbered AS SELECT row_number() OVER (ORDER BY a) FROM t')
+
+query I
+SELECT max("row_number() OVER (ORDER BY a)") FROM s.numbered
+----
+3
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW ordered_list AS SELECT group_concat(g, '','' ORDER BY a) AS l FROM t')
+
+query T
+FROM s.ordered_list
+----
+apricot,Ähre,Apple
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW first AS SELECT COALESCE(a, 0) AS a FROM t ORDER BY t.a LIMIT 1')
+
+query I
+FROM s.first
+----
+0
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW last AS SELECT id FROM t ORDER BY a DESC LIMIT 2')
+
+query I
+FROM s.last
+----
+1
+3
+
+# the columns of a view keep the way they are compared
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW renamed(k, v, w) AS SELECT id, n, m FROM t')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW found AS SELECT k FROM renamed WHERE v = ''A''')
+
+query I
+FROM s.found
+----
+1
+2
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW plain AS SELECT id, n, m FROM t')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW halves AS SELECT m / 2 AS h FROM plain')
+
+query R
+FROM s.halves
+----
+2.0
+3.75
+2.0
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW last_id AS SELECT max(id) AS id FROM plain WHERE id < 3')
+
+query I
+FROM s.last_id
+----
+2
+
+# SQLite reads a name in double quotes that it cannot find as a string
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW other_name AS SELECT "id_1" || ''!'' AS c FROM (SELECT id, id FROM t) LIMIT 1')
+
+query T
+FROM s.other_name
+----
+id_1!
+
+# DuckDB does not read the generated columns of a table
+statement ok
+CALL sqlite_query('s', 'CREATE TABLE doubled (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2))')
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO doubled VALUES (1), (2)')
+
+statement ok
+CALL sqlite_query('s', 'CREATE TABLE other (a INTEGER, b INTEGER)')
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO other VALUES (1, 2), (2, 5)')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW natural_join AS SELECT doubled.a FROM doubled NATURAL JOIN other')
+
+query I
+FROM s.natural_join
+----
+1
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW joined AS SELECT k, b FROM renamed JOIN other ON a = k')
+
+query II
+FROM s.joined ORDER BY k
+----
+1	2
+2	5
+
+# SQLite takes another column for a name that several columns have
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW repeated_alias AS SELECT a AS k, -b AS k FROM other ORDER BY k LIMIT 1')
+
+query II
+FROM s.repeated_alias
+----
+1	-2
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW alias_of_star AS SELECT *, -b AS a FROM other ORDER BY a LIMIT 1')
+
+query III
+FROM s.alias_of_star
+----
+1	2	-2
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW column_of_join AS
+	SELECT r.a, l.b FROM other AS l LEFT JOIN (SELECT a FROM other WHERE a = 1) AS r USING (a) ORDER BY a DESC LIMIT 1')
+
+query II
+FROM s.column_of_join
+----
+NULL	5
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW repeated_union AS
+	SELECT a, b AS a FROM other UNION ALL SELECT 0, 3 ORDER BY a LIMIT 1')
+
+query II
+FROM s.repeated_union
+----
+1	2
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW repeated_name AS
+	SELECT max(a_1) AS m FROM (SELECT a, b AS a, a + b AS a_1 FROM other)')
+
+query I
+FROM s.repeated_name
+----
+7
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW repeated_list AS
+	WITH q(a, a, a_1) AS (SELECT a, b, a + b FROM other) SELECT max(a_1) AS m FROM q')
+
+query I
+FROM s.repeated_list
+----
+7
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW repeated_outer AS
+	SELECT (SELECT a_1 FROM (SELECT o.a, o.b AS a, 9 AS a_1)) AS m FROM other AS o LIMIT 1')
+
+query I
+FROM s.repeated_outer
+----
+9
+
+# SQLite reads a quoted name that is no column as text, DuckDB takes the row of the table
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW quoted_name AS SELECT count(DISTINCT "o") AS n FROM other AS o')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW quoted_row AS SELECT "o" AS r FROM other AS o LIMIT 1')
+
+query IT
+FROM s.quoted_name, s.quoted_row
+----
+1	o
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW keyword_name AS SELECT a AS "true", b AS column1 FROM other')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW over_keyword AS SELECT max(column1) AS m FROM keyword_name')
+
+query I
+FROM s.over_keyword
+----
+2
+
+# but not for these
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW sorted_star AS SELECT *, a - b AS d FROM other ORDER BY d LIMIT 1')
+
+query III
+FROM s.sorted_star
+----
+2	5	-3
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW sorted_union AS
+	SELECT a AS k, b FROM other UNION ALL SELECT 3, 1 ORDER BY b LIMIT 1')
+
+query II
+FROM s.sorted_union
+----
+3	1
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW counts AS SELECT a, count(*) AS n FROM t GROUP BY a')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW most AS SELECT max(n) AS n FROM counts')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW most_common AS SELECT a FROM counts JOIN most USING (n)')
+
+query I
+FROM s.most_common ORDER BY a NULLS FIRST
+----
+NULL
+-7
+7
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW next AS SELECT k + 1 AS k FROM renamed WHERE k > 2')
+
+query I
+FROM s.next
+----
+4
+
+# DuckDB would convert the text to an integer
+statement ok
+CALL sqlite_query('s', 'CREATE TABLE codes (a TEXT, c TEXT)')
+
+statement ok
+CALL sqlite_query('s', 'INSERT INTO codes VALUES (''1'', ''one''), (''1.5'', ''other'')')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW joined_codes AS SELECT b, c FROM other JOIN codes USING (a)')
+
+query IT
+FROM s.joined_codes
+----
+2	one
+
+# and the number to a timestamp
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW compared AS
+	SELECT id FROM t LEFT JOIN other ON ts = b WHERE NOT (ts = t.a) AND t.a NOT IN (d, 3)')
+
+query I
+FROM s.compared
+----
+1
+
+# DuckDB evaluates the views that it wrote
+statement ok
+CREATE VIEW s.duckdb AS SELECT id, a / 2 AS q, round(a, -1) AS r, typeof(a) AS t FROM s.t
+WHERE g NOT LIKE '%P%' ORDER BY a LIMIT 2
+
+query IRIT
+FROM s.duckdb
+----
+3	-3.5	-10	BIGINT
+1	3.5	10	BIGINT
+
+# but another program reads them with the rules of SQLite
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW over_duckdb AS SELECT max(q) AS q, max(r) AS r FROM duckdb')
+
+query RI
+FROM s.over_duckdb
+----
+-3.0	-7
+
+statement ok
+CREATE VIEW s.duckdb_abs AS SELECT abs(a) AS a FROM s.t
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW over_abs AS SELECT max(a) AS a FROM duckdb_abs')
+
+statement ok
+CREATE VIEW s.duckdb_found AS SELECT id FROM s.t WHERE n = 'A'
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW over_found AS SELECT count(*) AS c FROM duckdb_found')
+
+query I
+FROM s.over_found
+----
+2
+
+statement ok
+CREATE VIEW s.duckdb_sums AS SELECT g, sum(a) AS a FROM s.t WHERE a > 0 GROUP BY g
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW over_sums AS SELECT max(a) AS a FROM duckdb_sums WHERE g <> ''''')
+
+query I
+FROM s.over_sums
+----
+7
+
+statement ok
+CREATE VIEW s.duckdb_values AS SELECT coalesce(u, u) AS u FROM s.t
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW counted_values AS SELECT count(*) AS c FROM duckdb_values')
+
+query I
+FROM s.counted_values
+----
+3
+
+statement ok
+CREATE VIEW s.duckdb_halves AS SELECT m / 2 AS h FROM s.t
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW sum_halves AS SELECT sum(h) AS s FROM duckdb_halves')
+
+query R
+FROM s.sum_halves
+----
+7.75
+
+statement ok
+CREATE VIEW s.duckdb_names AS SELECT id, n, m, trim(n) AS r FROM s.t
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW found_names AS SELECT id FROM duckdb_names WHERE n = ''A''')
+
+query I
+FROM s.found_names
+----
+1
+2
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW half_names AS SELECT id, m / 2 AS h FROM duckdb_names')
+
+query IR
+FROM s.half_names
+----
+1	2.0
+2	3.75
+3	2.0
+
+statement ok
+CREATE VIEW s.over_divided AS SELECT q + 1 AS q FROM s.divided ORDER BY q LIMIT 1
+
+query R
+FROM s.over_divided
+----
+-2.0
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW totals AS SELECT total(a) AS t FROM t')
+
+statement ok
+CREATE VIEW s.largest_total AS SELECT 1 AS k, max(t) AS t FROM s.totals
+
+query ITT
+SELECT k, typeof(k), t FROM s.largest_total
+----
+1	INTEGER	0.0
+
+query T
+SELECT sql LIKE '% FROM t WHERE (g NOT LIKE ''\%P\%'') ORDER BY a LIMIT 2 /* DuckDB */' ESCAPE '\'
+FROM sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name = ''duckdb''')
+----
+true
+
+# earlier versions print the same parentheses but no comment
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW earlier AS SELECT id, (a / 2) AS q, -(a) AS n FROM t WHERE (id = 1)')
+
+query IRI
+FROM s.earlier
+----
+1	3.5	-7
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW earlier_format AS SELECT strftime(d, ''%Y'') AS y FROM t ORDER BY y LIMIT 1')
+
+query T
+FROM s.earlier_format
+----
+2024
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW earlier_count AS
+	SELECT a, count_star() AS n FROM t GROUP BY a ORDER BY a LIMIT 1')
+
+query II
+FROM s.earlier_count
+----
+-7	1
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW earlier_values AS
+	SELECT * FROM (VALUES (1), (NULL)) AS valueslist ORDER BY 1 LIMIT 1')
+
+query I
+FROM s.earlier_values
+----
+1
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW earlier_quotient AS SELECT (a / 2) AS q FROM t LIMIT 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW earlier_negated AS SELECT ((-(a)) / 2) AS q FROM t LIMIT 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW earlier_in AS SELECT id, round(a, -1) AS r FROM t WHERE (a IN (7, 9))')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW earlier_not_in AS
+	SELECT id, round(a, -1) AS q FROM t WHERE ((a + 1) NOT IN (-6, 9))')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW earlier_cast AS SELECT id FROM t
+	WHERE (CAST(''10:00:00'' AS "TIME WITH TIME ZONE") IS NOT NULL) ORDER BY a LIMIT 1')
+
+query RRIIIII
+FROM s.earlier_quotient, s.earlier_negated, s.earlier_in, s.earlier_not_in, s.earlier_cast
+----
+3.5	-3.5	1	10	1	10	3
+
+# another program writes them at other places or other text around them
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW enclosed AS SELECT (a) / 2 AS q FROM t LIMIT 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW enclosed_two AS SELECT a / (2) AS q FROM t LIMIT 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW enclosed_twice AS SELECT ((a / 2)) AS q FROM t LIMIT 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW enclosed_group AS
+	SELECT a / 2 AS q FROM t GROUP BY ((a / 2)) ORDER BY q DESC LIMIT 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW enclosed_lower AS select (a / 2) as q from t limit 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW enclosed_sum AS SELECT (a * 2) + (a / 2) AS s FROM t LIMIT 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW negated AS SELECT -(a) AS n, round(a, -1) AS r FROM t LIMIT 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW listed AS SELECT a IN (7, 9) AS f, round(a, -1) AS r FROM t LIMIT 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW not_listed AS SELECT NOT (a IN (7, 9)) AS f, round(a, -1) AS r FROM t LIMIT 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW not_equal AS SELECT (NOT a = 3) AS f, round(a, -1) AS r FROM t LIMIT 1')
+
+query RRRRRR
+FROM s.enclosed, s.enclosed_two, s.enclosed_twice, s.enclosed_group, s.enclosed_lower, s.enclosed_sum
+----
+3.0	3.0	3.0	3.0	3.0	17.0
+
+query IRTRTRTR
+FROM s.negated, s.listed, s.not_listed, s.not_equal
+----
+-7	7.0	true	7.0	false	7.0	true	7.0
+
+query T
+SELECT view_name FROM duckdb_views() WHERE database_name = 's' AND NOT contains(sql, 'sqlite_query(') ORDER BY view_name
+----
+counts
+daily
+duckdb
+duckdb_abs
+duckdb_found
+duckdb_halves
+duckdb_names
+duckdb_sums
+duckdb_values
+earlier
+earlier_cast
+earlier_count
+earlier_format
+earlier_in
+earlier_negated
+earlier_not_in
+earlier_quotient
+earlier_values
+filtered
+first
+joined
+keyword_name
+last
+last_id
+monthly
+most
+most_common
+next
+numbered
+ordered
+ordered_list
+over_abs
+over_divided
+over_sums
+plain
+renamed
+sorted_star
+sorted_union
+subqueries
+
+# a statement uses the same rows, also those that the transaction has changed
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.t (id, a, g) VALUES (4, 9, 'ANT')
+
+query I
+SELECT count(*) FROM s.liked
+----
+3
+
+query I
+DELETE FROM s.t WHERE id NOT IN (SELECT id FROM s.liked)
+----
+1
+
+query IR
+SELECT id, q FROM s.divided
+----
+1	3.0
+2	NULL
+4	4.0
+
+statement ok
+ROLLBACK
+
+# SQLite does not use the collation of the session
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW same_text AS SELECT id FROM t WHERE g IN (''apple'', ''apricot'')')
+
+statement ok
+SET default_collation = 'NOCASE'
+
+query I
+FROM s.same_text
+----
+2
+
+statement ok
+RESET default_collation
+
+# SQLite sorts the strings of a UTF-16 database by their UTF-16 bytes
+statement ok
+COPY (SELECT content FROM read_blob('data/db/utf16.db')) TO '{TEST_DIR}/view_with_other_meaning_utf16.db' (FORMAT blob)
+
+statement ok
+ATTACH '{TEST_DIR}/view_with_other_meaning_utf16.db' AS u (TYPE SQLITE)
+
+statement ok
+CALL sqlite_query('u', 'CREATE VIEW largest AS SELECT v FROM t ORDER BY v || ''x'' DESC LIMIT 1')
+
+query T
+FROM u.largest
+----
+c
+
+# remote pushdown has the same rows
+statement ok
+DETACH s
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/attach_view_with_other_meaning.db' AS s (TYPE SQLITE)
+
+query IR
+SELECT count(*), sum(q) FROM s.divided WHERE q <> 1
+----
+2	0.0
+
+query II
+SELECT max(id), min(id) FROM s.ordered
+----
+3	2
+
+query II
+EXPLAIN SELECT max(id), min(id) FROM s.ordered
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*NULLS FIRST LIMIT 2.*
+
+# a macro does not replace a function of the view
+statement ok
+CREATE MACRO abs(v) AS 'macro'
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW absolute AS SELECT abs(a) AS a FROM t')
+
+query T
+FROM s.absolute
+----
+7
+NULL
+7
+
+query T
+FROM s.over_abs
+----
+7
+
+# the columns are compared as SQLite stores them
+statement ok
+SET sqlite_all_varchar = true
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW larger_text AS SELECT id FROM t WHERE a > ''10'' OR a = 7')
+
+query T
+FROM s.larger_text
+----
+1
+
+# SQLite counts the bytes of a BLOB
+statement ok
+CALL sqlite_query('s', 'CREATE TABLE bytes AS SELECT CAST(''é'' AS BLOB) AS v')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW text_length AS SELECT length(v) AS n FROM bytes')
+
+query I
+FROM s.text_length
+----
+2
+
+query T
+FROM s.largest
+----
+10
+
+# a transaction does not read a table again after the setting has changed
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM s.untyped_numbers
+----
+2
+
+statement ok
+RESET sqlite_all_varchar
+
+query T
+FROM s.largest
+----
+10
+
+statement ok
+ROLLBACK

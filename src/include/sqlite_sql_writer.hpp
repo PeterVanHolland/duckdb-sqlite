@@ -100,6 +100,20 @@ public:
 	static SQLiteWriterResult WriteQuery(ClientContext &context, SQLiteCatalog &catalog, QueryNode &node);
 	//! Serialize a (DDL) statement
 	static SQLiteWriterResult WriteStatement(ClientContext &context, SQLiteCatalog &catalog, SQLStatement &statement);
+	//! What WriteViewQuery finds in a view and the views that it reads
+	struct ComparedView {
+		//! The collation to write for the columns that SQLite compares in another way
+		string collation;
+		//! The columns and queries of the views that the view reads
+		map<string, string> nested_views;
+		bool has_other_comparison = false;
+		bool divides_double_by_integer = false;
+		bool reads_integer_as_double = false;
+		bool computes_values = false;
+		bool all_varchar = false;
+	};
+	//! Write the query of a view with its meaning in DuckDB, empty if SQLite has no SQL for it
+	static string WriteViewQuery(ClientContext &context, SQLiteCatalog &catalog, QueryNode &node, ComparedView &view);
 
 	//! Collect the names of all CTEs defined anywhere in the query
 	static void CollectCTENames(QueryNode &node, identifier_set_t &cte_names);
@@ -128,6 +142,8 @@ private:
 	LogicalType RequireType(const ParsedExpression &expr);
 	//! The type of a column of a base table of an enclosing query (e.g. a correlated reference)
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
+	//! SQLite can compare a value of an untyped column in another way, but not with the collation of the column
+	void VerifyComputedValue(const ParsedExpression &expr);
 	//! The result types and names of a query (empty if they cannot be determined)
 	vector<LogicalType> InferQueryTypes(const QueryNode &node, vector<string> *names = nullptr);
 	//! As InferQueryTypes, for a part of the written query - which lives as long as the writer, so it is bound once
@@ -143,6 +159,11 @@ private:
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
 
+	static string WriteComparedQuery(ClientContext &context, SQLiteCatalog &catalog, QueryNode &node,
+	                                 ComparedView &view);
+	string WriteComparedViewRef(const BaseTableRef &ref, ViewCatalogEntry &view);
+	//! Throws if SQLite gives other names than DuckDB to the columns of a subquery or CTE
+	void VerifyComparedNames(const QueryNode &node, const vector<Identifier> &aliases);
 	//! The functions of the extension cannot be used in statements, they are executed (or stored) as is
 	void RequireExtensionFunctions(const string &construct);
 
@@ -288,6 +309,8 @@ private:
 	//! with a star)
 	case_insensitive_set_t referenced_columns;
 	bool all_columns_referenced = true;
+	//! Set by WriteViewQuery
+	optional_ptr<ComparedView> compared_view;
 };
 
 } // namespace duckdb

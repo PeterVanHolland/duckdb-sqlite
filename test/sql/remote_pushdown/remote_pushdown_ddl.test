@@ -190,7 +190,7 @@ CREATE VIEW s.v2 AS SELECT i, v FROM s.w WHERE i > 1 AND v IS NOT NULL
 query I
 SELECT * FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''v2''')
 ----
-CREATE VIEW "v2" AS SELECT "i", "v" FROM "w" WHERE (("i" > 1) AND ("v" IS NOT NULL))
+CREATE VIEW "v2" AS SELECT "i", "v" FROM "w" WHERE (("i" > 1) AND ("v" IS NOT NULL)) /* DuckDB */
 
 query II
 SELECT * FROM s.v2
@@ -205,7 +205,7 @@ CREATE VIEW s.v3 AS SELECT i, v FROM s.t WHERE dt > DATE '2020-06-01'
 query I
 SELECT * FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''v3''')
 ----
-CREATE VIEW v3 AS SELECT i, v FROM t WHERE (dt > CAST('2020-06-01' AS DATE))
+CREATE VIEW v3 AS SELECT i, v FROM t WHERE (dt > CAST('2020-06-01' AS DATE)) /* DuckDB */
 
 # constructs that SQLite does not support are executed locally
 query II

@@ -299,7 +299,7 @@ CREATE VIEW s.hv AS SELECT count(*) AS c, max(v) AS m FROM s.t HAVING count(*) >
 query I
 SELECT * FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''hv''')
 ----
-CREATE VIEW "hv" AS SELECT count(*) AS "c", max("v") AS "m" FROM "t" HAVING (count(*) > 3)
+CREATE VIEW "hv" AS SELECT count(*) AS "c", max("v") AS "m" FROM "t" HAVING (count(*) > 3) /* DuckDB */
 
 foreach db l s
 
@@ -315,7 +315,7 @@ statement ok
 CREATE VIEW s.ov AS SELECT g, string_agg(v, '-' ORDER BY i DESC) AS sa FROM s.t GROUP BY g
 
 query I
-SELECT * FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''ov''')
+SELECT replace(sql, ' /* DuckDB */', '') FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''ov''')
 ----
 CREATE VIEW "ov" AS SELECT "g", group_concat("v", '-' ORDER BY "i" DESC NULLS LAST) AS "sa" FROM "t" GROUP BY "g"
 

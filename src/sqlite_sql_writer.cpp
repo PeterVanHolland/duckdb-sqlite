@@ -380,6 +380,9 @@ optional_ptr<SQLiteTableEntry> SQLiteSQLWriter::LookupTable(const QualifiedName 
 		return nullptr;
 	}
 	auto &table = entry->Cast<SQLiteTableEntry>();
+	if (compared_view) {
+		table.LoadPushdownInfo(SQLiteTransaction::Get(context, catalog).GetDB(context));
+	}
 	if (!table.has_pushdown_info) {
 		throw InternalException("SQLiteSQLWriter: the remote pushdown metadata of table \"%s\" was not loaded",
 		                        table.name.GetIdentifierName());
@@ -403,44 +406,47 @@ optional_ptr<ViewCatalogEntry> SQLiteSQLWriter::LookupView(const BaseTableRef &r
 }
 
 //! Whether every construct of a query (with its subqueries) can be pushed down
-static bool SQLiteSupportsQuery(SQLiteCatalog &catalog, QueryNode &node);
+template <class T>
+static bool SQLiteSupportsQuery(T &capabilities, QueryNode &node);
 
-static bool SQLiteSupportsExpression(SQLiteCatalog &catalog, ParsedExpression &expr) {
-	if (!catalog.SupportsPushdown(expr)) {
+template <class T>
+static bool SQLiteSupportsExpression(T &capabilities, ParsedExpression &expr) {
+	if (!capabilities.SupportsPushdown(expr)) {
 		return false;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY &&
-	    !SQLiteSupportsQuery(catalog, *expr.Cast<SubqueryExpression>().SubqueryMutable()->node)) {
+	    !SQLiteSupportsQuery(capabilities, *expr.Cast<SubqueryExpression>().SubqueryMutable()->node)) {
 		return false;
 	}
 	bool result = true;
 	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](ParsedExpression &child) { result = result && SQLiteSupportsExpression(catalog, child); });
+	    expr, [&](ParsedExpression &child) { result = result && SQLiteSupportsExpression(capabilities, child); });
 	return result;
 }
 
-static bool SQLiteSupportsQuery(SQLiteCatalog &catalog, QueryNode &node) {
-	if (!catalog.SupportsPushdown(node)) {
+template <class T>
+static bool SQLiteSupportsQuery(T &capabilities, QueryNode &node) {
+	if (!capabilities.SupportsPushdown(node)) {
 		return false;
 	}
 	bool result = true;
 	// the nested query nodes (of subqueries in the FROM clause, set operations and CTEs) are visited as well
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    node,
-	    [&](unique_ptr<ParsedExpression> &child) { result = result && SQLiteSupportsExpression(catalog, *child); },
+	    [&](unique_ptr<ParsedExpression> &child) { result = result && SQLiteSupportsExpression(capabilities, *child); },
 	    [&](TableRef &ref) {
-		    result = result && catalog.SupportsPushdown(ref);
+		    result = result && capabilities.SupportsPushdown(ref);
 		    if (result && ref.type == TableReferenceType::SUBQUERY) {
-			    result = catalog.SupportsPushdown(*ref.Cast<SubqueryRef>().subquery->node);
+			    result = capabilities.SupportsPushdown(*ref.Cast<SubqueryRef>().subquery->node);
 		    }
 	    });
 	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 		for (auto &child : node.Cast<SetOperationNode>().children) {
-			result = result && catalog.SupportsPushdown(*child);
+			result = result && capabilities.SupportsPushdown(*child);
 		}
 	}
 	for (auto &cte : node.cte_map.map) {
-		result = result && (!cte.second->query_node || catalog.SupportsPushdown(*cte.second->query_node));
+		result = result && (!cte.second->query_node || capabilities.SupportsPushdown(*cte.second->query_node));
 	}
 	return result;
 }
@@ -472,6 +478,80 @@ bool SQLiteSQLWriter::IsCTEReference(const BaseTableRef &ref) {
 		}
 	}
 	return false;
+}
+
+string SQLiteSQLWriter::WriteComparedQuery(ClientContext &context, SQLiteCatalog &catalog, QueryNode &node,
+                                           ComparedView &view) {
+	SQLiteCapabilities capabilities;
+	if (!SQLiteSupportsQuery(capabilities, node)) {
+		throw SQLitePushdownNotSupported("unsupported query of a view");
+	}
+	SQLiteSQLWriter writer(context, catalog, true);
+	writer.compared_view = view;
+	writer.CollectColumnReferences(node);
+	return writer.WriteQueryNode(node);
+}
+
+string SQLiteSQLWriter::WriteViewQuery(ClientContext &context, SQLiteCatalog &catalog, QueryNode &node,
+                                       ComparedView &view) {
+	string query;
+	try {
+		query = WriteComparedQuery(context, catalog, node, view);
+	} catch (std::exception &) {
+		return string();
+	}
+	if ((view.divides_double_by_integer && view.reads_integer_as_double) ||
+	    (view.computes_values && view.all_varchar)) {
+		return string();
+	}
+	string result;
+	for (auto &nested : view.nested_views) {
+		// SQLite compiles these like views
+		result += (result.empty() ? "WITH " : ", ") + nested.first + nested.second;
+	}
+	return result + " SELECT * FROM (" + query + ")";
+}
+
+static vector<Identifier> GetColumnNames(const ViewCatalogEntry &view) {
+	return BindContext::AliasColumnNames(view.name, view.GetColumnInfo()->names, view.aliases);
+}
+
+//! SQLite gives other names than DuckDB to repeated columns of a query and to the columns true and false
+static void SQLiteVerifyColumnNames(const vector<Identifier> &names) {
+	identifier_set_t unique_names {Identifier("true"), Identifier("false")};
+	for (auto &name : names) {
+		if (!unique_names.insert(name).second) {
+			throw SQLitePushdownNotSupported("a query whose columns have other names in SQLite");
+		}
+	}
+}
+
+void SQLiteSQLWriter::VerifyComparedNames(const QueryNode &node, const vector<Identifier> &aliases) {
+	vector<string> result_names;
+	if (InferQueryTypesCached(node, &result_names).empty()) {
+		throw SQLitePushdownNotSupported("cannot determine the columns of a query");
+	}
+	vector<Identifier> names;
+	for (auto &name : result_names) {
+		names.push_back(names.size() < aliases.size() ? aliases[names.size()] : Identifier(name));
+	}
+	SQLiteVerifyColumnNames(names);
+}
+
+string SQLiteSQLWriter::WriteComparedViewRef(const BaseTableRef &ref, ViewCatalogEntry &view) {
+	auto name = WriteIdentifier(view.name);
+	if (compared_view->nested_views.emplace(name, string()).second) {
+		auto names = GetColumnNames(view);
+		SQLiteVerifyColumnNames(names);
+		string columns;
+		for (auto &column : names) {
+			columns += (columns.empty() ? "" : ", ") + WriteIdentifier(column);
+		}
+		auto query = view.GetQuery().Copy();
+		auto sql = WriteComparedQuery(context, catalog, *query->Cast<SelectStatement>().node, *compared_view);
+		compared_view->nested_views[name] = "(" + columns + ") AS NOT MATERIALIZED (" + sql + ")";
+	}
+	return ref.alias.empty() ? name : name + " AS " + WriteIdentifier(ref.alias);
 }
 
 void SQLiteSQLWriter::CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables,
@@ -797,6 +877,23 @@ LogicalType SQLiteSQLWriter::RequireType(const ParsedExpression &expr) {
 		throw SQLitePushdownNotSupported("cannot determine the type of " + expr.ToString());
 	}
 	return result;
+}
+
+void SQLiteSQLWriter::VerifyComputedValue(const ParsedExpression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CASE:
+	case ExpressionClass::FUNCTION:
+	case ExpressionClass::OPERATOR:
+	case ExpressionClass::SUBQUERY:
+	case ExpressionClass::WINDOW:
+		if (InferType(expr).id() == LogicalTypeId::BLOB) {
+			throw SQLitePushdownNotSupported("unsupported value of an untyped column");
+		}
+		compared_view->computes_values = true;
+		break;
+	default:
+		break;
+	}
 }
 
 vector<LogicalType> SQLiteSQLWriter::InferQueryTypes(const QueryNode &node, vector<string> *names) {
@@ -1228,7 +1325,7 @@ string SQLiteSQLWriter::WriteCast(const string &child_str, const LogicalType &so
 		break;
 	case LogicalTypeId::DATE:
 		if (source_id == LogicalTypeId::TIMESTAMP) {
-			return "substr(" + child_str + ", 1, 10)";
+			return compared_view ? "date(" + child_str + ")" : "substr(" + child_str + ", 1, 10)";
 		}
 		break;
 	default:
@@ -1393,9 +1490,14 @@ bool SQLiteSQLWriter::ProvidesColumn(const TableRef &ref, const Identifier &name
 			InferCTETypes(base, names);
 		} else {
 			auto table = LookupTable(base);
+			auto view = !table && compared_view ? LookupView(base) : nullptr;
 			if (table) {
 				for (auto &column : table->GetColumns().Logical()) {
 					names.push_back(column.Name().GetIdentifierName());
+				}
+			} else if (view) {
+				for (auto &column : GetColumnNames(*view)) {
+					names.push_back(column.GetIdentifierName());
 				}
 			}
 		}
@@ -1557,6 +1659,11 @@ vector<string> SQLiteSQLWriter::WriteComparisonOperands(const vector<reference<c
 			if (!cast_value || !SQLiteCapabilities::SupportsValue(*cast_value)) {
 				// e.g. DuckDB raises an error
 				throw SQLitePushdownNotSupported("constant cannot be converted to the compared type");
+			}
+			if (compared_view && target.id() == LogicalTypeId::DOUBLE && SQLiteIsIntegerType(types[i]) &&
+			    cast_value->DefaultCastAs(types[i]) == values[i]) {
+				// SQLite compares a double with the integer
+				cast_value = values[i];
 			}
 			result.push_back(WriteConstant(*cast_value));
 			continue;
@@ -1748,7 +1855,7 @@ string SQLiteSQLWriter::WriteDisjunction(const ConjunctionExpression &disjunctio
 			common.push_back(conjunct);
 		}
 	}
-	if (common.empty()) {
+	if (common.empty() || compared_view) {
 		string result = "(";
 		for (idx_t i = 0; i < disjunction.GetChildren().size(); i++) {
 			result += (i > 0 ? " OR " : "") + WriteCondition(*disjunction.GetChildren()[i]);
@@ -1955,7 +2062,9 @@ void SQLiteSQLWriter::VerifyCorrelatedSubquery(const QueryNode &node) {
 
 string SQLiteSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 	auto &node = *subquery.Subquery()->node;
-	VerifyCorrelatedSubquery(node);
+	if (!compared_view) {
+		VerifyCorrelatedSubquery(node);
+	}
 	switch (subquery.GetSubqueryType()) {
 	case SubqueryType::EXISTS:
 		return "EXISTS (" + WriteQueryNode(node) + ")";
@@ -1968,7 +2077,7 @@ string SQLiteSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 		    !error_on_multiple_rows.IsNull()) {
 			check_rows = BooleanValue::Get(error_on_multiple_rows);
 		}
-		if (!check_rows || ReturnsSingleRow(node)) {
+		if (!check_rows || compared_view || ReturnsSingleRow(node)) {
 			return "(" + WriteQueryNode(node) + ")";
 		}
 		// SQLite returns the first row of a scalar subquery, DuckDB raises an error for more than one row
@@ -2005,6 +2114,9 @@ string SQLiteSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 }
 
 string SQLiteSQLWriter::WriteExpression(const ParsedExpression &expr) {
+	if (compared_view && !compared_view->collation.empty()) {
+		VerifyComputedValue(expr);
+	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONSTANT:
 		return WriteConstant(expr.Cast<ConstantExpression>().GetLiteral().ToValue());
@@ -2030,7 +2142,16 @@ string SQLiteSQLWriter::WriteExpression(const ParsedExpression &expr) {
 		auto &comparison = expr.Cast<ComparisonExpression>();
 		vector<reference<const ParsedExpression>> operands {comparison.Left(), comparison.Right()};
 		auto written = WriteComparisonOperands(operands);
-		return "(" + written[0] + " " + SQLiteComparisonOperator(expr.GetExpressionType()) + " " + written[1] + ")";
+		auto type = expr.GetExpressionType();
+		Value date;
+		if (compared_view &&
+		    (type == ExpressionType::COMPARE_GREATERTHANOREQUALTO || type == ExpressionType::COMPARE_LESSTHAN) &&
+		    SQLiteCapabilities::TryGetConstantValue(comparison.Right(), date) &&
+		    written[1] == WriteConstant(Value(date.ToString() + " 00:00:00"))) {
+			// SQLite compares the text of a timestamp with the date in the same way
+			written[1] = WriteConstant(date);
+		}
+		return "(" + written[0] + " " + SQLiteComparisonOperator(type) + " " + written[1] + ")";
 	}
 	case ExpressionClass::CONJUNCTION: {
 		auto &conjunction = expr.Cast<ConjunctionExpression>();
@@ -2117,6 +2238,14 @@ string SQLiteSQLWriter::WriteDivision(const ParsedExpression &left, const Parsed
                                       bool integer_division, const string &overflow_minimum) {
 	if (!SQLiteHasDefaultDivisionSemantics(context)) {
 		throw SQLitePushdownNotSupported("non-default division semantics");
+	}
+	Value divisor;
+	if (compared_view && !integer_division && SQLiteCapabilities::TryGetConstantValue(right, divisor)) {
+		// SQLite only divides integers in another way, without a conversion
+		bool is_double = RequireType(left).id() == LogicalTypeId::DOUBLE;
+		bool by_integer = SQLiteIsIntegerType(divisor.type());
+		compared_view->divides_double_by_integer |= is_double && by_integer;
+		integer_division = is_double || !by_integer;
 	}
 	auto x = WriteOperand(left);
 	auto y = WriteOperand(right);
@@ -2244,8 +2373,12 @@ string SQLiteSQLWriter::WriteArithmetic(const FunctionExpression &func, const st
 		if (left_type.id() == LogicalTypeId::BLOB || right_type.id() == LogicalTypeId::BLOB) {
 			throw SQLitePushdownNotSupported("unsupported concatenation");
 		}
-		return "(" + WriteAs(left_expr, LogicalType::VARCHAR) + " || " + WriteAs(right_expr, LogicalType::VARCHAR) +
-		       ")";
+		auto write_text = [&](const ParsedExpression &expr, const LogicalType &type) {
+			// SQLite converts an integer to the same text without a cast
+			return compared_view && SQLiteIsIntegerType(type) ? WriteExpression(expr)
+			                                                  : WriteAs(expr, LogicalType::VARCHAR);
+		};
+		return "(" + write_text(left_expr, left_type) + " || " + write_text(right_expr, right_type) + ")";
 	}
 	if (name == "&" || name == "|" || name == "xor") {
 		if (!SQLiteIsIntegerType(left_type) || !SQLiteIsIntegerType(right_type)) {
@@ -2301,6 +2434,10 @@ string SQLiteSQLWriter::WriteArithmetic(const FunctionExpression &func, const st
 	if (SQLiteIsNumericOrDecimalType(left_type) && SQLiteIsNumericOrDecimalType(right_type)) {
 		// DECIMAL arithmetic is exact in DuckDB - it is only supported where the result is a DOUBLE
 		auto result_type = RequireType(func);
+		if (compared_view && GetTypeIdSize(result_type.InternalType()) < sizeof(int64_t)) {
+			// the numbers of SQLite have 8 bytes
+			throw SQLitePushdownNotSupported("unsupported arithmetic of " + result_type.ToString());
+		}
 		if (!SQLiteIsNumericType(result_type)) {
 			throw SQLitePushdownNotSupported("unsupported arithmetic for " + left_type.ToString() + " and " +
 			                                 right_type.ToString());
@@ -2464,6 +2601,10 @@ bool SQLiteSQLWriter::TryWriteScalarFunction(const FunctionExpression &func, con
 		value = StringValue::Get(constant);
 		return true;
 	};
+	if (compared_view && children.size() == 1 && (name == "trim" || name == "ltrim" || name == "rtrim")) {
+		// SQLite only removes U+0020
+		throw SQLitePushdownNotSupported("unsupported arguments for " + name);
+	}
 	static const case_insensitive_set_t OPERATORS = {"+", "-", "*",   "/",  "//", "%", "||",
 	                                                 "&", "|", "xor", "<<", ">>", "~"};
 	if (OPERATORS.count(name) > 0) {
@@ -3138,6 +3279,22 @@ bool SQLiteSQLWriter::TryWriteDateFunction(const string &name, const vector<Func
 		         WriteExpression(arg(2)) + ")";
 		return true;
 	}
+	if (name == "strftime" && compared_view) {
+		// the format comes first in SQLite
+		Value format;
+		if (children.size() != 2 || !SQLiteCapabilities::TryGetConstantValue(arg(0), format) || format.IsNull()) {
+			throw SQLitePushdownNotSupported("unsupported strftime arguments");
+		}
+		require_timestamp(1);
+		auto text = format.ToString();
+		for (idx_t i = text.find('%'); i != string::npos; i = text.find('%', i + 2)) {
+			if (i + 1 == text.size() || !StringUtil::Contains("YmdHMSjw%", text.substr(i + 1, 1))) {
+				throw SQLitePushdownNotSupported("unsupported strftime format");
+			}
+		}
+		result = "strftime(" + WriteConstant(format) + ", " + WriteExpression(arg(1)) + ")";
+		return true;
+	}
 	if (name == "strftime") {
 		Value format;
 		if (children.size() != 2 || !SQLiteCapabilities::TryGetConstantValue(arg(1), format) || format.IsNull() ||
@@ -3204,10 +3361,10 @@ string SQLiteSQLWriter::WriteAggregateCall(const string &name, const vector<Func
 	}
 	if (name == "sum" || name == "avg" || name == "mean") {
 		auto type = RequireType(arg(0));
-		if (!SQLiteIsNumericType(type)) {
+		if (!SQLiteIsNumericType(type) && !(compared_view && type.id() == LogicalTypeId::BOOLEAN)) {
 			throw SQLitePushdownNotSupported("unsupported argument type for " + name);
 		}
-		if (name != "sum" && SQLiteIsIntegerType(type)) {
+		if (name != "sum" && SQLiteIsIntegerType(type) && !compared_view) {
 			// DuckDB sums the integers exactly - SQLite as floating point numbers once the sum overflows
 			RequireExtensionFunctions("avg of integers");
 			return "duckdb_avg(" + distinct_str + WriteExpression(arg(0)) + ")";
@@ -3594,6 +3751,9 @@ string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref) {
 	auto table = LookupTable(ref);
 	if (!table) {
 		auto view = LookupView(ref);
+		if (view && compared_view) {
+			return WriteComparedViewRef(ref, *view);
+		}
 		if (view) {
 			return WriteViewRef(ref, *view);
 		}
@@ -3612,7 +3772,19 @@ string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref) {
 			// a column that is not used by the query is not converted - its type can be one that is not pushed down
 			read = SQLiteColumnRead(*table, column, column_name);
 		}
-		if (!read.empty()) {
+		if (compared_view) {
+			// the conversion of a number or a date does not change its order
+			auto &type = column.Type();
+			bool other_comparison = !read.empty() && (SQLiteIsStringType(type) || type.id() == LogicalTypeId::BLOB);
+			compared_view->has_other_comparison |= other_comparison;
+			compared_view->reads_integer_as_double |= !read.empty() && type.id() == LogicalTypeId::DOUBLE;
+			compared_view->all_varchar |= table->all_varchar;
+			read = "";
+			if (!compared_view->collation.empty()) {
+				requires_conversion = true;
+				read = other_comparison ? column_name + " COLLATE " + compared_view->collation : "";
+			}
+		} else if (!read.empty()) {
 			requires_conversion = true;
 			if (statement_mode) {
 				// the conversions use SQL that DuckDB cannot read back (e.g. a COLLATE BINARY)
@@ -3741,6 +3913,9 @@ string SQLiteSQLWriter::WriteTableRef(const TableRef &ref) {
 	}
 	case TableReferenceType::SUBQUERY: {
 		auto &subquery = ref.Cast<SubqueryRef>();
+		if (compared_view) {
+			VerifyComparedNames(*subquery.subquery->node, subquery.column_name_alias);
+		}
 		auto query = "(" + WriteQueryNode(*subquery.subquery->node) + ")";
 		string alias;
 		if (subquery.alias.empty()) {
@@ -3979,6 +4154,9 @@ string SQLiteSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 			hidden_ctes.insert(kv.first);
 		}
 		if (cte.query_node) {
+			if (compared_view) {
+				VerifyComparedNames(*cte.query_node, cte.aliases);
+			}
 			auto definition = cte.query_node->Copy();
 			SQLiteWalkBaseTables(
 			    *definition, identifier_set_t(), [&](BaseTableRef &ref, const identifier_set_t &scope) {
@@ -5221,7 +5399,7 @@ void SQLiteSQLWriter::WriteCreateView(CreateViewInfo &info, SQLiteWriterResult &
 		native_info->on_conflict = info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT
 		                               ? OnCreateConflict::IGNORE_ON_CONFLICT
 		                               : OnCreateConflict::ERROR_ON_CONFLICT;
-		result.sql = GetCreateViewSQL(*native_info);
+		result.sql = GetCreateViewSQL(*native_info) + DUCKDB_VIEW_COMMENT;
 		return;
 	}
 	result.sql = "CREATE VIEW ";
@@ -5236,7 +5414,7 @@ void SQLiteSQLWriter::WriteCreateView(CreateViewInfo &info, SQLiteWriterResult &
 		}
 		result.sql += ")";
 	}
-	result.sql += " AS " + query_sql;
+	result.sql += " AS " + query_sql + DUCKDB_VIEW_COMMENT;
 }
 
 void SQLiteSQLWriter::VerifyEntryExists(CatalogType type, const QualifiedName &name) {

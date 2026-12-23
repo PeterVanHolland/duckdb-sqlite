@@ -436,7 +436,7 @@ CREATE VIEW s.dv AS SELECT i, g FROM s.t WHERE i IS DISTINCT FROM g
 query I
 SELECT * FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''dv''')
 ----
-CREATE VIEW "dv" AS SELECT "i", "g" FROM "t" WHERE ("i" IS DISTINCT FROM "g")
+CREATE VIEW "dv" AS SELECT "i", "g" FROM "t" WHERE ("i" IS DISTINCT FROM "g") /* DuckDB */
 
 foreach db l s
 
