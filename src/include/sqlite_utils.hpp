@@ -39,6 +39,10 @@ public:
 	static string EscapeQuotes(const string &text, char quote);
 	static string WriteQuotedAndEscaped(const string &text, char quote);
 	static string WriteOptionallyQuoted(const string &text, char quote = '"', bool allow_caps = true);
+	//! Rejects a name that is not valid UTF-8
+	static void VerifyName(const string &name, const string &kind, const string &location);
+	//! Rejects a definition that is not valid UTF-8
+	static void VerifyDefinition(const string &sql, const string &kind, const string &name);
 
 	//! The value of sqlite_all_varchar, false when it is not set or NULL
 	static bool AllVarchar(ClientContext &context);

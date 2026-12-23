@@ -290,6 +290,7 @@ vector<string> SQLiteDB::GetEntries(string entry_type) {
 	    Prepare("SELECT name FROM sqlite_master WHERE length(sql) > 0 AND type='" + entry_type + "'");
 	while (stmt.Step()) {
 		auto table_name = stmt.GetValue<string>(0);
+		SQLiteUtils::VerifyName(table_name, entry_type, "the SQLite database");
 		result.push_back(std::move(table_name));
 	}
 	return result;
@@ -324,7 +325,9 @@ void SQLiteDB::GetIndexInfo(const string &index_name, string &sql, string &table
 	                                  SQLiteUtils::SanitizeString(index_name)));
 	while (stmt.Step()) {
 		table_name = stmt.GetValue<string>(0);
+		SQLiteUtils::VerifyName(table_name, "table", "the SQLite database");
 		sql = stmt.GetValue<string>(1);
+		SQLiteUtils::VerifyDefinition(sql, "index", index_name);
 		return;
 	}
 	throw InternalException("GetViewInfo - index \"%s\" not found", index_name);
@@ -336,6 +339,7 @@ void SQLiteDB::GetViewInfo(const string &view_name, string &sql) {
 	                                  SQLiteUtils::SanitizeString(view_name)));
 	while (stmt.Step()) {
 		sql = stmt.GetValue<string>(0);
+		SQLiteUtils::VerifyDefinition(sql, "view", view_name);
 		return;
 	}
 	throw InternalException("GetViewInfo - view \"%s\" not found", view_name);
@@ -405,6 +409,7 @@ void SQLiteDB::GetTableInfo(const string &table_name, bool utf8, ColumnList &col
 	utf8_text_affinity.clear();
 	shape = SQLiteTableShape();
 	vector<string> all_column_names;
+	auto location = "the SQLite table \"" + table_name + "\"";
 
 	// table_xinfo also lists the hidden (e.g. generated) columns: DuckDB does not read them, but they hide row id names
 	stmt = Prepare(StringUtil::Format("PRAGMA table_xinfo('%s')", SQLiteUtils::SanitizeString(table_name)));
@@ -419,6 +424,7 @@ void SQLiteDB::GetTableInfo(const string &table_name, bool utf8, ColumnList &col
 		if (hidden) {
 			continue;
 		}
+		SQLiteUtils::VerifyName(sqlite_colname, "column", location);
 		auto cid = columns.LogicalColumnCount();
 		auto sqlite_type = StringUtil::Lower(stmt.GetValue<string>(2));
 		auto not_null = stmt.GetValue<int>(3);
@@ -435,6 +441,10 @@ void SQLiteDB::GetTableInfo(const string &table_name, bool utf8, ColumnList &col
 		}
 		ColumnDefinition column(Identifier(std::move(sqlite_colname)), std::move(column_type));
 		if (!default_value.empty()) {
+			if (!Value::StringIsValid(default_value)) {
+				throw InvalidInputException("The default of the column \"%s\" in %s is not valid UTF-8",
+				                            column.Name().GetIdentifierName(), location);
+			}
 			auto default_expr = ParseSQLiteDefault(default_value, column.Type());
 			if (default_expr) {
 				column.SetDefaultValue(std::move(default_expr));

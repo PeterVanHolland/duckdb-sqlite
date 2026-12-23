@@ -641,18 +641,23 @@ static void AttachFunction(ClientContext &context, TableFunctionInput &data_p, D
 	options.access_mode = AccessMode::READ_ONLY;
 	SQLiteDB db = SQLiteDB::Open(data.file_name, options, context);
 	auto dconn = Connection(context.db->GetDatabase(context));
+	// the views are validated before anything is created
+	vector<string> view_definitions;
 	{
-		auto tables = db.GetTables();
-		for (auto &table_name : tables) {
-			CreateTableView(dconn, data.file_name, table_name, data.overwrite);
+		SQLiteStatement stmt = db.Prepare("SELECT name, sql FROM sqlite_master WHERE type='view'");
+		while (stmt.Step()) {
+			auto view_name = stmt.GetValue<string>(0);
+			SQLiteUtils::VerifyName(view_name, "view", "the SQLite database");
+			auto view_sql = stmt.GetValue<string>(1);
+			SQLiteUtils::VerifyDefinition(view_sql, "view", view_name);
+			view_definitions.push_back(std::move(view_sql));
 		}
 	}
-	{
-		SQLiteStatement stmt = db.Prepare("SELECT sql FROM sqlite_master WHERE type='view'");
-		while (stmt.Step()) {
-			auto view_sql = stmt.GetValue<string>(0);
-			dconn.Query(view_sql);
-		}
+	for (auto &table_name : db.GetTables()) {
+		CreateTableView(dconn, data.file_name, table_name, data.overwrite);
+	}
+	for (auto &view_sql : view_definitions) {
+		dconn.Query(view_sql);
 	}
 	data.finished = true;
 }

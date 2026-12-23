@@ -170,7 +170,9 @@ static unique_ptr<FunctionData> SQLiteQueryBind(ClientContext &context, TableFun
 			modifies_database = true;
 		}
 		for (idx_t c = 0; c < stmt.GetColumnCount(); c++) {
-			names.emplace_back(Identifier(stmt.GetName(c)));
+			auto name = stmt.GetName(c);
+			SQLiteUtils::VerifyName(name, "column", "the result of the SQLite query");
+			names.emplace_back(Identifier(std::move(name)));
 		}
 	}
 	if (!column_types.empty()) {

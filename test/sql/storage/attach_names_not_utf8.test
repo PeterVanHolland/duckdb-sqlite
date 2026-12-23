@@ -1,0 +1,145 @@
+# name: test/sql/storage/attach_names_not_utf8.test
+# description: A name or a definition in the schema of a SQLite file that is not valid UTF-8 raises an error
+# group: [storage]
+
+require sqlite_scanner
+
+# the file has the tables ok and n1, whose second column is named FF 7A
+statement ok
+ATTACH 'data/db/column_name_not_utf8.db' AS s (TYPE SQLITE, READ_ONLY)
+
+statement error
+DESCRIBE s.n1
+----
+The column name "\xFFz" in the SQLite table "n1" is not valid UTF-8
+
+statement error
+SELECT * FROM s.n1
+----
+The column name "\xFFz" in the SQLite table "n1" is not valid UTF-8
+
+statement error
+SELECT * FROM sqlite_scan('data/db/column_name_not_utf8.db', 'n1')
+----
+The column name "\xFFz" in the SQLite table "n1" is not valid UTF-8
+
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT * FROM n1')
+----
+The column name "\xFFz" in the result of the SQLite query is not valid UTF-8
+
+# a query that names the columns reads the table
+query II
+SELECT * FROM sqlite_query('s', 'WITH t(a, b) AS (SELECT * FROM n1) SELECT * FROM t')
+----
+1	42
+
+# the name does not reach a table of DuckDB
+statement error
+CREATE TABLE c AS SELECT * FROM s.n1
+----
+The column name "\xFFz" in the SQLite table "n1" is not valid UTF-8
+
+statement error
+SHOW ALL TABLES
+----
+The column name "\xFFz" in the SQLite table "n1" is not valid UTF-8
+
+# a table beside it is read
+query I
+SELECT i FROM s.ok
+----
+7
+
+# sqlite_attach names the table whose view it cannot create
+statement error
+CALL sqlite_attach('data/db/column_name_not_utf8.db')
+----
+Failed to create view 'n1': The column name "\xFFz" in the SQLite table "n1" is not valid UTF-8
+
+statement ok
+DROP VIEW ok
+
+statement ok
+DETACH s
+
+query II
+SELECT (SELECT count(*) FROM duckdb_tables()), (SELECT count(*) FROM duckdb_views() WHERE NOT internal)
+----
+0	0
+
+# the file has the table ok, a table FF 74 with an index and a view FF 76
+statement ok
+ATTACH 'data/db/entry_names_not_utf8.db' AS s (TYPE SQLITE, READ_ONLY)
+
+statement error
+SHOW ALL TABLES
+----
+The table name "\xFFt" in the SQLite database is not valid UTF-8
+
+statement error
+SELECT count(*) FROM duckdb_views()
+----
+The view name "\xFFv" in the SQLite database is not valid UTF-8
+
+# the index of the table FF 74 has a valid name
+statement error
+SELECT count(*) FROM duckdb_indexes()
+----
+The table name "\xFFt" in the SQLite database is not valid UTF-8
+
+statement error
+CALL sqlite_attach('data/db/entry_names_not_utf8.db')
+----
+The view name "\xFFv" in the SQLite database is not valid UTF-8
+
+statement ok
+ATTACH ':memory:' AS target
+
+statement error
+COPY FROM DATABASE s TO target
+----
+The table name "\xFFt" in the SQLite database is not valid UTF-8
+
+query I
+SELECT i FROM s.ok
+----
+7
+
+statement ok
+DETACH s
+
+# nothing of the file is left in DuckDB
+query II
+SELECT (SELECT count(*) FROM duckdb_tables()), (SELECT count(*) FROM duckdb_views() WHERE NOT internal)
+----
+0	0
+
+# the file has the table d with the column default FF, the view v with the column name FF 63 and an index with FF
+statement ok
+ATTACH 'data/db/definitions_not_utf8.db' AS s (TYPE SQLITE, READ_ONLY)
+
+statement error
+SELECT * FROM s.d
+----
+The default of the column "s" in the SQLite table "d" is not valid UTF-8
+
+statement error
+SELECT * FROM s.v
+----
+The definition of the view "v" in the SQLite database is not valid UTF-8
+
+statement error
+SELECT count(*) FROM duckdb_indexes()
+----
+The definition of the index "ok_idx" in the SQLite database is not valid UTF-8
+
+statement error
+CALL sqlite_attach('data/db/definitions_not_utf8.db')
+----
+The definition of the view "v" in the SQLite database is not valid UTF-8
+
+query I
+SELECT i FROM s.ok
+----
+7
