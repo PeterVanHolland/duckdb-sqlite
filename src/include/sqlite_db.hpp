@@ -50,7 +50,7 @@ public:
 	//! @param context Required for opening through DuckDB's FileSystem VFS
 	static SQLiteDB Open(const string &path, const SQLiteOpenOptions &options, ClientContext &context,
 	                     bool is_shared = false);
-	bool TryPrepare(const string &query, SQLiteStatement &result);
+	bool TryPrepare(const string &query, SQLiteStatement &result, optional_ptr<string> error = nullptr);
 	//! Prepare a query without the legacy double-quoted string literals - a double-quoted identifier that does not
 	//! resolve makes the query fail instead of being read as a string. Returns the error message if it fails.
 	bool TryPrepareStrict(const string &query, string &error);

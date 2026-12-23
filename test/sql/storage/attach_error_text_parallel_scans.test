@@ -1,0 +1,80 @@
+# name: test/sql/storage/attach_error_text_parallel_scans.test
+# description: The text of an error of SQLite while other threads use the same handle of a transaction
+# group: [storage]
+
+require sqlite_scanner
+
+# the scans of the other threads run beside the one that fails
+statement ok
+SET threads = 4
+
+statement ok
+ATTACH '{TEST_DIR}/attach_error_text_parallel_scans.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.t (i BIGINT)
+
+statement ok
+INSERT INTO s.t SELECT range FROM range(200)
+
+# in a transaction all scans of the file share one handle, the first one fails inside SQLite at its first row
+# and after 150 rows
+foreach threshold 0 150
+
+loop i 0 300
+
+statement ok
+BEGIN
+
+statement error
+SELECT count(*) FROM (
+	SELECT x FROM sqlite_query('s',
+		'SELECT CASE WHEN i < ${threshold} THEN i ELSE abs(-9223372036854775807 - 1) END AS x FROM t')
+	UNION ALL SELECT i FROM s.t WHERE i > 1
+	UNION ALL SELECT i FROM s.t WHERE i > 2
+	UNION ALL SELECT i FROM s.t WHERE i > 3
+	UNION ALL SELECT i FROM s.t WHERE i > 4
+	UNION ALL SELECT i FROM s.t WHERE i > 5
+	UNION ALL SELECT i FROM s.t WHERE i > 6
+	UNION ALL SELECT i FROM s.t WHERE i > 7
+	UNION ALL SELECT i FROM s.t WHERE i > 8
+	UNION ALL SELECT i FROM s.t WHERE i > 9
+	UNION ALL SELECT i FROM s.t WHERE i > 10
+	UNION ALL SELECT i FROM s.t WHERE i > 11
+	UNION ALL SELECT i FROM s.t WHERE i > 12
+	UNION ALL SELECT i FROM s.t WHERE i > 13
+	UNION ALL SELECT i FROM s.t WHERE i > 14
+	UNION ALL SELECT i FROM s.t WHERE i > 15
+	UNION ALL SELECT i FROM s.t WHERE i > 16
+	UNION ALL SELECT i FROM s.t WHERE i > 17
+	UNION ALL SELECT i FROM s.t WHERE i > 18
+	UNION ALL SELECT i FROM s.t WHERE i > 19
+	UNION ALL SELECT i FROM s.t WHERE i > 20
+	UNION ALL SELECT i FROM s.t WHERE i > 21
+	UNION ALL SELECT i FROM s.t WHERE i > 22
+	UNION ALL SELECT i FROM s.t WHERE i > 23
+)
+----
+integer overflow
+
+statement ok
+ROLLBACK
+
+endloop
+
+endloop
+
+# the text of a statement that SQLite cannot prepare
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT no_such_column FROM t')
+----
+no such column: no_such_column
+
+# the text of a statement that SQLite executes without a result
+statement ok
+INSERT INTO s.t VALUES (1)
+
+statement error
+CREATE UNIQUE INDEX t_i_idx ON s.main.t (i)
+----
+UNIQUE constraint failed: t.i
