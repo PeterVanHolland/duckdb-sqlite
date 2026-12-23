@@ -123,8 +123,7 @@ bool SQLiteCapabilities::SupportsValue(const Value &value) {
 		// SQLite has no NaN
 		return !std::isnan(value.GetValue<double>());
 	case LogicalTypeId::DECIMAL:
-		// decimals are written as (inexact) REAL literals, they are only supported where DuckDB converts them
-		// to DOUBLE - which is verified by the writer
+		// decimals are written as REAL literals, the writer verifies that a double keeps their digits
 		return true;
 	case LogicalTypeId::VARCHAR:
 		// SQLite reads statements up to the first NUL byte

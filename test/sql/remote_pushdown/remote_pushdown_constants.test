@@ -89,6 +89,29 @@ SELECT i FROM {db}.t WHERE i = 1.0 OR i = '2'
 1
 2
 
+# a double cannot represent these decimals
+query T
+SELECT 562949953421312.3 FROM {db}.t WHERE i = 1
+----
+562949953421312.3
+
+query I
+SELECT i FROM {db}.t WHERE i < 1.00000000000000001 OR i = 1.99999999999999999
+----
+1
+
+query I
+SELECT i FROM {db}.t WHERE i + 4503599627370496 > 4503599627370496.8
+----
+1
+2
+3
+
+query II
+SELECT d * 3.14159265358979323846, i / 1.00000000000000001 FROM {db}.t WHERE i = 1
+----
+4.71238898038469	1.0
+
 query I
 SELECT i FROM {db}.t WHERE d > 1 OR d < -1e10 ORDER BY i
 ----
@@ -201,6 +224,12 @@ query II
 EXPLAIN SELECT CASE v WHEN 1 THEN 'one' WHEN 'a' THEN 'a' END AS c FROM s.t
 ----
 physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# DuckDB converts the decimals to doubles
+query II
+EXPLAIN SELECT d * 3.14159265358979323846 AS a, i / 1.00000000000000001 AS b FROM s.t WHERE i < 123456789012.345
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
 
 # constants without a representation in SQLite are not pushed down
 query II

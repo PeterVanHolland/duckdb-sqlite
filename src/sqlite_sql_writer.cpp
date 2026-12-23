@@ -1096,9 +1096,15 @@ string SQLiteSQLWriter::WriteConstant(const Value &value) {
 		}
 		return WriteDouble(double_value);
 	}
-	case LogicalTypeId::DECIMAL:
-		// decimals are only supported where DuckDB converts them to DOUBLE
+	case LogicalTypeId::DECIMAL: {
+		// a double keeps fifteen digits
+		static constexpr uint8_t DIGITS = 15;
+		auto scale = DecimalType::GetScale(value.type());
+		if (scale > DIGITS || !value.DefaultTryCastAs(LogicalType::DECIMAL(DIGITS, scale))) {
+			throw SQLitePushdownNotSupported("decimal that a double rounds");
+		}
 		return WriteDouble(value.GetValue<double>());
+	}
 	case LogicalTypeId::VARCHAR: {
 		auto &str = StringValue::Get(value);
 		if (str.find('\0') != string::npos) {
@@ -1276,6 +1282,12 @@ string SQLiteSQLWriter::WriteAs(const ParsedExpression &expr, const LogicalType 
 		return expr_str;
 	}
 	return WriteCast(expr_str, source_type, target_type);
+}
+
+string SQLiteSQLWriter::WriteOperand(const ParsedExpression &expr) {
+	// DuckDB converts a decimal to a double before it computes a double
+	auto is_decimal = RequireType(expr).id() == LogicalTypeId::DECIMAL;
+	return is_decimal ? WriteAs(expr, LogicalType::DOUBLE) : WriteExpression(expr);
 }
 
 //! The type DuckDB converts the operands of e.g. COALESCE to
@@ -2106,8 +2118,8 @@ string SQLiteSQLWriter::WriteDivision(const ParsedExpression &left, const Parsed
 	if (!SQLiteHasDefaultDivisionSemantics(context)) {
 		throw SQLitePushdownNotSupported("non-default division semantics");
 	}
-	auto x = WriteExpression(left);
-	auto y = WriteExpression(right);
+	auto x = WriteOperand(left);
+	auto y = WriteOperand(right);
 	if (!integer_division) {
 		x = "CAST(" + x + " AS DOUBLE)";
 	}
@@ -2186,7 +2198,7 @@ string SQLiteSQLWriter::WriteArithmetic(const FunctionExpression &func, const st
 	auto left_type = RequireType(left_expr);
 	auto right_type = RequireType(right_expr);
 	auto binary = [&](const string &op) {
-		return "(" + WriteExpression(left_expr) + " " + op + " " + WriteExpression(right_expr) + ")";
+		return "(" + WriteOperand(left_expr) + " " + op + " " + WriteOperand(right_expr) + ")";
 	};
 	if (name == "/") {
 		if (!SQLiteIsNumericOrDecimalType(left_type) || !SQLiteIsNumericOrDecimalType(right_type)) {

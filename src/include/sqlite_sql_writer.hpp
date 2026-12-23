@@ -235,6 +235,8 @@ private:
 	                 bool try_cast = false, bool result_value = false);
 	//! Write an expression converted to a type (e.g. the result type of a CASE)
 	string WriteAs(const ParsedExpression &expr, const LogicalType &target_type);
+	//! Write an operand of an arithmetic operator
+	string WriteOperand(const ParsedExpression &expr);
 	//! The common type that DuckDB converts a set of expressions to (e.g. the arguments of COALESCE)
 	LogicalType CommonType(const vector<reference<const ParsedExpression>> &expressions);
 	//! Write the operands of a comparison (or of IN / BETWEEN) - converted to the type DuckDB compares them as
