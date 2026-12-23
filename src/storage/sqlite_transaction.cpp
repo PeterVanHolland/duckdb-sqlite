@@ -28,6 +28,8 @@ public:
 private:
 	mutex lock;
 	case_insensitive_map_t<unique_ptr<CatalogEntry>> catalog_entries;
+	// a running statement can still use these entries
+	vector<unique_ptr<CatalogEntry>> erased_entries;
 };
 
 optional_ptr<CatalogEntry> SQLiteCatalogMap::InsertEntry(const string &entry_name,
@@ -58,6 +60,9 @@ void SQLiteCatalogMap::EraseEntry(const string &entry_name) {
 
 void SQLiteCatalogMap::Clear() {
 	lock_guard<mutex> guard(lock);
+	for (auto &entry : catalog_entries) {
+		erased_entries.push_back(std::move(entry.second));
+	}
 	catalog_entries.clear();
 }
 

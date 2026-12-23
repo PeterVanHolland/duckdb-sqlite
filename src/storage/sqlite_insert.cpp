@@ -5,10 +5,14 @@
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "storage/sqlite_table_entry.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
+#include "duckdb/common/file_system.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "sqlite_db.hpp"
+#include "sqlite_scanner.hpp"
 #include "sqlite_stmt.hpp"
 
 namespace duckdb {
@@ -37,6 +41,8 @@ public:
 	idx_t insert_count;
 	//! The number of columns in the INSERT statement
 	idx_t column_count;
+	//! The rows of a source that reads the database
+	unique_ptr<ColumnDataCollection> source_rows;
 };
 
 //! The input contains all physical columns of the table, with defaults filled in for unspecified columns
@@ -65,28 +71,37 @@ string GetInsertSQL(SQLiteTableEntry *entry, idx_t &column_count) {
 	return result;
 }
 
-unique_ptr<GlobalSinkState> SQLiteInsert::GetGlobalSinkState(ClientContext &context) const {
+static void InitializeInsert(ClientContext &context, const SQLiteInsert &insert, SQLiteInsertGlobalState &gstate) {
 	SQLiteTableEntry *insert_table;
-	if (!table) {
-		auto &schema_ref = *schema.get_mutable();
+	if (!insert.table) {
+		auto &schema_ref = *insert.schema.get_mutable();
 		insert_table =
-		    &schema_ref.CreateTable(schema_ref.GetCatalogTransaction(context), *info)->Cast<SQLiteTableEntry>();
+		    &schema_ref.CreateTable(schema_ref.GetCatalogTransaction(context), *insert.info)->Cast<SQLiteTableEntry>();
 	} else {
-		insert_table = &table.get_mutable()->Cast<SQLiteTableEntry>();
+		insert_table = &insert.table.get_mutable()->Cast<SQLiteTableEntry>();
 	}
 	auto &transaction = SQLiteTransaction::Get(context, insert_table->catalog);
+	gstate.transaction = transaction;
+	gstate.table_name = insert_table->name.GetIdentifierName();
+	gstate.statement = transaction.GetDB(context).Prepare(GetInsertSQL(insert_table, gstate.column_count));
+}
+
+unique_ptr<GlobalSinkState> SQLiteInsert::GetGlobalSinkState(ClientContext &context) const {
 	auto result = make_uniq<SQLiteInsertGlobalState>(context);
-	result->transaction = transaction;
-	result->table_name = insert_table->name.GetIdentifierName();
-	result->statement = transaction.GetDB(context).Prepare(GetInsertSQL(insert_table, result->column_count));
+	if (source_reads_database) {
+		result->source_rows = make_uniq<ColumnDataCollection>(context, children[0].get().GetTypes());
+	}
+	// the source of a CREATE TABLE AS can read the table that is replaced
+	if (table || !source_reads_database) {
+		InitializeInsert(context, *this, *result);
+	}
 	return std::move(result);
 }
 
 //===--------------------------------------------------------------------===//
 // Sink
 //===--------------------------------------------------------------------===//
-SinkResultType SQLiteInsert::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
-	auto &gstate = sink_state->Cast<SQLiteInsertGlobalState>();
+static void InsertRows(SQLiteInsertGlobalState &gstate, DataChunk &chunk) {
 	if (chunk.ColumnCount() != gstate.column_count) {
 		throw InternalException("SQLiteInsert: expected %llu input columns, got %llu", gstate.column_count,
 		                        chunk.ColumnCount());
@@ -103,7 +118,31 @@ SinkResultType SQLiteInsert::Sink(ExecutionContext &context, DataChunk &chunk, O
 		stmt.Reset();
 	}
 	gstate.insert_count += chunk.size();
+}
+
+SinkResultType SQLiteInsert::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
+	auto &gstate = input.global_state.Cast<SQLiteInsertGlobalState>();
+	if (gstate.source_rows) {
+		gstate.source_rows->Append(chunk);
+	} else {
+		InsertRows(gstate, chunk);
+	}
 	return SinkResultType::NEED_MORE_INPUT;
+}
+
+SinkFinalizeType SQLiteInsert::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+                                        OperatorSinkFinalizeInput &input) const {
+	auto &gstate = input.global_state.Cast<SQLiteInsertGlobalState>();
+	if (gstate.source_rows) {
+		if (!table) {
+			InitializeInsert(context, *this, gstate);
+		}
+		for (auto &chunk : gstate.source_rows->Chunks()) {
+			context.InterruptCheck();
+			InsertRows(gstate, chunk);
+		}
+	}
+	return SinkFinalizeType::READY;
 }
 
 //===--------------------------------------------------------------------===//
@@ -174,6 +213,33 @@ PhysicalOperator &AddCastToSQLiteTypes(ClientContext &context, PhysicalPlanGener
 	return proj;
 }
 
+//! Whether the query can read the database, "path" is its canonical path
+static bool ReadsDatabase(FileSystem &fs, const PhysicalOperator &op, const string &path) {
+	if (op.type == PhysicalOperatorType::CTE_SCAN) {
+		// the query of the CTE can be outside of this plan
+		return true;
+	}
+	if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+		auto &scan = op.Cast<PhysicalTableScan>();
+		auto &name = scan.function.GetName().GetIdentifierName();
+		if ((name == "sqlite_scan" || name == "sqlite_query") &&
+		    fs.CanonicalizePath(scan.bind_data->Cast<SqliteBindData>().file_name) == path) {
+			return true;
+		}
+	}
+	for (auto &child : op.GetChildren()) {
+		if (ReadsDatabase(fs, child.get(), path)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool ReadsDatabase(ClientContext &context, const PhysicalOperator &op, const string &path) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	return ReadsDatabase(fs, op, fs.CanonicalizePath(path));
+}
+
 PhysicalOperator &SQLiteCatalog::PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
                                             optional_ptr<PhysicalOperator> plan) {
 	if (op.return_chunk) {
@@ -187,7 +253,8 @@ PhysicalOperator &SQLiteCatalog::PlanInsert(ClientContext &context, PhysicalPlan
 		throw InternalException("SQLiteCatalog::PlanInsert: insert without a child plan");
 	}
 	auto &inner_plan = AddCastToSQLiteTypes(context, planner, *plan);
-	auto &insert = planner.Make<SQLiteInsert>(op, op.table);
+	auto &insert = planner.Make<SQLiteInsert>(op, op.table).Cast<SQLiteInsert>();
+	insert.source_reads_database = ReadsDatabase(context, inner_plan, GetDBPath());
 	insert.children.push_back(inner_plan);
 	return insert;
 }
@@ -195,7 +262,8 @@ PhysicalOperator &SQLiteCatalog::PlanInsert(ClientContext &context, PhysicalPlan
 PhysicalOperator &SQLiteCatalog::PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner,
                                                    LogicalCreateTable &op, PhysicalOperator &plan) {
 	auto &inner_plan = AddCastToSQLiteTypes(context, planner, plan);
-	auto &insert = planner.Make<SQLiteInsert>(op, op.schema, std::move(op.info));
+	auto &insert = planner.Make<SQLiteInsert>(op, op.schema, std::move(op.info)).Cast<SQLiteInsert>();
+	insert.source_reads_database = ReadsDatabase(context, inner_plan, GetDBPath());
 	insert.children.push_back(inner_plan);
 	return insert;
 }

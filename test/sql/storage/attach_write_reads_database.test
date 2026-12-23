@@ -1,0 +1,138 @@
+# name: test/sql/storage/attach_write_reads_database.test
+# description: Write to a SQLite database from a query that reads it
+# group: [storage]
+
+require sqlite_scanner
+
+# an INSERT that reads its own rows never ends
+set query_timeout 60
+
+statement ok
+ATTACH '{TEST_DIR}/attach_write_reads_database.db' AS s (TYPE SQLITE, BUSY_TIMEOUT 100)
+
+statement ok
+CREATE TABLE s.t AS SELECT range AS i, 0 AS v FROM range(10000)
+
+# a replaced table is read before it is dropped
+statement ok
+BEGIN
+
+query I
+CREATE OR REPLACE TABLE s.t AS SELECT i, v + 1 AS v FROM s.t WHERE i < 9000
+----
+9000
+
+query I
+CREATE OR REPLACE TABLE s.t AS
+SELECT i, v + 1 AS v FROM s.t WHERE i < 5000 UNION ALL SELECT i, v + 1 FROM s.t WHERE i >= 5000
+----
+9000
+
+query I
+CREATE OR REPLACE TABLE s.t AS
+SELECT i::BIGINT AS i, v::BIGINT AS v FROM sqlite_query('s', 'SELECT i, v + 1 AS v FROM t')
+----
+9000
+
+query III
+SELECT count(*), sum(i), sum(v) FROM s.t
+----
+9000	40495500	27000
+
+# an INSERT does not read its own rows
+query I
+INSERT INTO s.t SELECT i + 10000, 0 FROM s.t
+----
+9000
+
+query I
+INSERT INTO s.t SELECT range + 40000, 0 FROM range(1000) UNION ALL SELECT i + 20000, 0 FROM s.t
+----
+19000
+
+query I
+WITH c AS MATERIALIZED (SELECT * FROM s.t) INSERT INTO s.t SELECT i + 50000, 0 FROM c
+----
+37000
+
+query III
+SELECT count(*), count(DISTINCT i), sum(v) FROM s.t
+----
+74000	74000	27000
+
+# an UPDATE does not find its own rows in the index
+statement ok
+CREATE INDEX t_i ON s.main.t(i)
+
+query I
+UPDATE s.t SET i = i + 100000 WHERE i >= 0
+----
+74000
+
+query II
+SELECT min(i), max(i) FROM s.t
+----
+100000	190999
+
+statement ok
+ROLLBACK
+
+query III
+SELECT count(*), sum(i), sum(v) FROM s.t
+----
+10000	49995000	0
+
+# an in memory database has one connection
+statement ok
+ATTACH ':memory:' AS m (TYPE SQLITE)
+
+statement ok
+CREATE TABLE m.t AS SELECT range AS i FROM range(10000)
+
+query I
+CREATE OR REPLACE TABLE m.t AS SELECT i FROM m.t
+----
+10000
+
+query I
+INSERT INTO m.t SELECT i + 10000 FROM m.t
+----
+10000
+
+query II
+SELECT count(*), sum(i) FROM m.t
+----
+20000	199990000
+
+# the source clears the catalog cache with the entry of the table
+query I
+INSERT INTO s.t
+SELECT i, 0 FROM sqlite_query('s', 'UPDATE t SET v = 1 WHERE i < 2 RETURNING i', column_types := ['BIGINT'],
+	column_names := ['i'], modifies_database := true, preliminary_queries := ['CREATE TABLE n (i)'],
+	clear_catalog_cache := true)
+----
+2
+
+# more changes than the page cache holds do not wait for the lock of the scan
+statement ok
+CREATE TABLE s.big AS SELECT range AS i, repeat('x', 80) AS v FROM range(30000)
+
+query I
+UPDATE s.big SET v = repeat('y', 80)
+----
+30000
+
+query I
+INSERT INTO s.big SELECT i + 30000, v FROM sqlite_scan('{TEST_DIR}/./attach_write_reads_database.db', 'big')
+----
+30000
+
+query I
+CREATE TABLE s.copy AS SELECT * FROM s.big
+----
+60000
+
+query II
+SELECT count(DISTINCT i), min(v) = repeat('y', 80) FROM s.copy
+----
+60000	true

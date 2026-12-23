@@ -1,5 +1,6 @@
 #include "storage/sqlite_update.hpp"
 #include "storage/sqlite_table_entry.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "storage/sqlite_catalog.hpp"
 #include "storage/sqlite_transaction.hpp"
@@ -19,15 +20,17 @@ SQLiteUpdate::SQLiteUpdate(PhysicalPlan &physical_plan, LogicalOperator &op, Tab
 //===--------------------------------------------------------------------===//
 class SQLiteUpdateGlobalState : public GlobalSinkState {
 public:
-	SQLiteUpdateGlobalState(SQLiteTableEntry &table, SQLiteTransaction &transaction)
-	    : table(table), transaction(transaction), table_name(table.name.GetIdentifierName()), update_count(0) {
+	SQLiteUpdateGlobalState(ClientContext &context, SQLiteTableEntry &table, SQLiteTransaction &transaction,
+	                        const vector<LogicalType> &types)
+	    : table(table), transaction(transaction), table_name(table.name.GetIdentifierName()), rows(context, types) {
 	}
 
 	SQLiteTableEntry &table;
 	SQLiteTransaction &transaction;
 	string table_name;
 	SQLiteStatement statement;
-	idx_t update_count;
+	//! The new values and the row ids, all of them are read before the first write
+	ColumnDataCollection rows;
 };
 
 string GetUpdateSQL(SQLiteTableEntry &table, const vector<PhysicalIndex> &index, const string &rowid_name) {
@@ -50,7 +53,7 @@ unique_ptr<GlobalSinkState> SQLiteUpdate::GetGlobalSinkState(ClientContext &cont
 	auto &sqlite_table = table.Cast<SQLiteTableEntry>();
 
 	auto &transaction = SQLiteTransaction::Get(context, sqlite_table.catalog);
-	auto result = make_uniq<SQLiteUpdateGlobalState>(sqlite_table, transaction);
+	auto result = make_uniq<SQLiteUpdateGlobalState>(context, sqlite_table, transaction, children[0].get().GetTypes());
 	auto &db = transaction.GetDB(context);
 	auto rowid_name = sqlite_table.GetWriteRowIdName(db);
 	result->statement = db.Prepare(GetUpdateSQL(sqlite_table, columns, rowid_name));
@@ -61,12 +64,14 @@ unique_ptr<GlobalSinkState> SQLiteUpdate::GetGlobalSinkState(ClientContext &cont
 // Sink
 //===--------------------------------------------------------------------===//
 SinkResultType SQLiteUpdate::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
-	auto &gstate = input.global_state.Cast<SQLiteUpdateGlobalState>();
+	input.global_state.Cast<SQLiteUpdateGlobalState>().rows.Append(chunk);
+	return SinkResultType::NEED_MORE_INPUT;
+}
 
+static void UpdateRows(SQLiteStatement &stmt, DataChunk &chunk) {
 	chunk.Flatten();
 	auto &row_identifiers = chunk.data[chunk.ColumnCount() - 1];
 	auto row_data = FlatVector::GetData<row_t>(row_identifiers);
-	auto &stmt = gstate.statement;
 	auto update_columns = chunk.ColumnCount() - 1;
 	for (idx_t r = 0; r < chunk.size(); r++) {
 		// bind the SET values
@@ -79,8 +84,16 @@ SinkResultType SQLiteUpdate::Sink(ExecutionContext &context, DataChunk &chunk, O
 		stmt.Step();
 		stmt.Reset();
 	}
-	gstate.update_count += chunk.size();
-	return SinkResultType::NEED_MORE_INPUT;
+}
+
+SinkFinalizeType SQLiteUpdate::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+                                        OperatorSinkFinalizeInput &input) const {
+	auto &gstate = input.global_state.Cast<SQLiteUpdateGlobalState>();
+	for (auto &chunk : gstate.rows.Chunks()) {
+		context.InterruptCheck();
+		UpdateRows(gstate.statement, chunk);
+	}
+	return SinkFinalizeType::READY;
 }
 
 //===--------------------------------------------------------------------===//
@@ -91,7 +104,7 @@ SourceResultType SQLiteUpdate::GetDataInternal(ExecutionContext &context, DataCh
 	auto &insert_gstate = sink_state->Cast<SQLiteUpdateGlobalState>();
 	insert_gstate.transaction.ClearRowIdInfo(insert_gstate.table_name);
 	chunk.SetChildCardinality(1);
-	chunk.data[0].SetValue(0, Value::BIGINT(insert_gstate.update_count));
+	chunk.data[0].SetValue(0, Value::BIGINT(insert_gstate.rows.Count()));
 	FlatVector::SetSize(chunk.data[0], count_t(1));
 
 	return SourceResultType::FINISHED;
