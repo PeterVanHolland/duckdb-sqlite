@@ -188,6 +188,10 @@ private:
 	string WriteCTEMap(const CommonTableExpressionMap &cte_map);
 	string WriteResultModifiers(const QueryNode &node);
 	string WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node = nullptr);
+	//! The column DuckDB orders a query by for a name, SQLite looks for the name in another way
+	string WriteOrderingName(const ColumnRefExpression &key, const QueryNode &node);
+	//! Whether a star over a FROM clause item expands to a column with the given name
+	bool StarProvidesColumn(const TableRef &ref, const Identifier &relation, const Identifier &name);
 	string WriteOrderingKey(const ParsedExpression &expr);
 	//! The name of the (single) result column of a query
 	string GetResultColumnName(const QueryNode &node);

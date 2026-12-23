@@ -3835,6 +3835,51 @@ static optional_ptr<const SelectNode> SQLiteLeftmostSelect(const QueryNode &node
 	}
 }
 
+bool SQLiteSQLWriter::StarProvidesColumn(const TableRef &ref, const Identifier &relation, const Identifier &name) {
+	if (relation.empty()) {
+		return ProvidesColumn(ref, name);
+	}
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		return StarProvidesColumn(*join.left, relation, name) || StarProvidesColumn(*join.right, relation, name);
+	}
+	vector<Identifier> bindings;
+	SQLiteGetBindings(ref, bindings);
+	return (bindings.empty() || bindings[0] == relation) && ProvidesColumn(ref, name);
+}
+
+string SQLiteSQLWriter::WriteOrderingName(const ColumnRefExpression &key, const QueryNode &node) {
+	auto &name = key.GetColumnName();
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		vector<string> names;
+		InferQueryTypesCached(node, &names);
+		for (idx_t i = 0; i < names.size(); i++) {
+			if (name == Identifier(names[i])) {
+				return to_string(i + 1);
+			}
+		}
+		throw SQLitePushdownNotSupported("ORDER BY of a name that is not a result column of the set operation");
+	}
+	auto &select = node.Cast<SelectNode>();
+	optional_ptr<const ParsedExpression> column;
+	idx_t matches = 0;
+	for (auto &entry : select.select_list) {
+		bool is_match = entry->GetAlias() == name;
+		if (entry->GetExpressionClass() == ExpressionClass::STAR) {
+			is_match = StarProvidesColumn(*select.from_table, entry->Cast<StarExpression>().RelationName(), name);
+		} else if (entry->GetAlias().empty() && entry->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		           entry->Cast<ColumnRefExpression>().GetColumnName() == name) {
+			is_match = true;
+			column = entry.get();
+		}
+		matches += is_match ? 1 : 0;
+	}
+	if (matches > 1) {
+		throw SQLitePushdownNotSupported("ORDER BY of a name that several result columns have");
+	}
+	return WriteExpression(column ? *column : key);
+}
+
 string SQLiteSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node) {
 	auto &config = DBConfig::GetConfig(context);
 	string result;
@@ -3851,6 +3896,9 @@ string SQLiteSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, option
 			for (idx_t i = 0; i < leftmost->select_list.size(); i++) {
 				keys.push_back(to_string(i + 1));
 			}
+		} else if (node && order.expression->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		           !order.expression->Cast<ColumnRefExpression>().IsQualified()) {
+			keys.push_back(WriteOrderingName(order.expression->Cast<ColumnRefExpression>(), *node));
 		} else {
 			keys.push_back(WriteOrderingKey(*order.expression));
 		}
@@ -4087,7 +4135,14 @@ string SQLiteSQLWriter::WriteFilteredSelectNode(const SelectNode &node) {
 		for (auto &order : order_modifier->orders) {
 			auto &expr = *order.expression;
 			unique_ptr<ParsedExpression> key;
-			if (SQLiteCapabilities::IsIntegerLiteral(expr) || expr.GetExpressionClass() == ExpressionClass::STAR) {
+			if (expr.GetExpressionClass() == ExpressionClass::STAR) {
+				// ORDER BY ALL
+				for (auto &name : names) {
+					orders.emplace_back(order.type, order.null_order, make_uniq<ColumnRefExpression>(Identifier(name)));
+				}
+				continue;
+			}
+			if (SQLiteCapabilities::IsIntegerLiteral(expr)) {
 				key = expr.Copy();
 			} else {
 				for (idx_t i = 0; i < node.select_list.size() && !key; i++) {
@@ -4115,7 +4170,7 @@ string SQLiteSQLWriter::WriteFilteredSelectNode(const SelectNode &node) {
 	}
 	result += " FROM (" + WriteExpandedSelectNode(inner) + ") WHERE " + filter;
 	if (!orders.empty()) {
-		result += " ORDER BY " + WriteOrderList(orders, &node);
+		result += " ORDER BY " + WriteOrderList(orders);
 	}
 	if (limit_modifier) {
 		result += " LIMIT " + (limit_modifier->limit ? WriteExpression(*limit_modifier->limit) : string("-1"));
@@ -4130,7 +4185,8 @@ unique_ptr<QueryNode> SQLiteSQLWriter::ExpandSelectAliases(const SelectNode &nod
 	case_insensitive_map_t<idx_t> aliases;
 	for (idx_t i = 0; i < node.select_list.size(); i++) {
 		auto &alias = node.select_list[i]->GetAlias();
-		if (!alias.empty() && aliases.find(alias.GetIdentifierName()) == aliases.end()) {
+		if (!alias.empty()) {
+			// DuckDB takes the last one of repeated aliases
 			aliases[alias.GetIdentifierName()] = i;
 		}
 	}
@@ -4462,7 +4518,7 @@ unique_ptr<QueryNode> SQLiteSQLWriter::CastSetOperationChild(const QueryNode &no
 }
 
 string SQLiteSQLWriter::WriteSetOperationNode(const SetOperationNode &node) {
-	auto types = InferQueryTypes(node);
+	auto types = InferQueryTypesCached(node);
 	if (types.empty()) {
 		throw SQLitePushdownNotSupported("cannot determine the types of a set operation");
 	}
