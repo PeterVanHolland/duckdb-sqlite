@@ -37,6 +37,8 @@ struct SqliteBindData : public TableFunctionData {
 	//! Whether the result columns are converted to their types whatever their SQLite storage class (sqlite_query
 	//! with column_types)
 	bool typed_result = false;
+	//! Whether a number with a fraction is an error in an integer column of a typed result instead of being rounded
+	bool check_integers = false;
 	//! Statements that are executed before the query (sqlite_query)
 	vector<string> preliminary_queries;
 	//! Whether the cached catalog entries of the transaction are cleared after executing the statement

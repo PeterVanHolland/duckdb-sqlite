@@ -319,6 +319,15 @@ static void SQLiteWalkBaseTables(QueryNode &node, const identifier_set_t &outer_
 	ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, walk_expr);
 }
 
+void SQLiteSQLWriter::EnumerateTables(QueryNode &node, const std::function<void(BaseTableRef &table)> &callback) {
+	SQLiteWalkBaseTables(node, identifier_set_t(), [&](BaseTableRef &base, const identifier_set_t &cte_scope) {
+		auto &name = base.GetQualifiedName();
+		if (name.Path().size() > 1 || cte_scope.count(name.Name()) == 0) {
+			callback(base);
+		}
+	});
+}
+
 void SQLiteSQLWriter::QualifyTables(QueryNode &node, const Identifier &catalog_name,
                                     const identifier_set_t &cte_names) {
 	if (node.type == QueryNodeType::INSERT_QUERY_NODE) {
@@ -1769,8 +1778,7 @@ static bool SQLiteRequiresHavingFilter(const SelectNode &node) {
 	return true;
 }
 
-//! Whether a query returns at most one row - an aggregate without GROUP BY, or with LIMIT 0 / 1
-static bool SQLiteReturnsSingleRow(const QueryNode &node) {
+bool SQLiteSQLWriter::ReturnsSingleRow(const QueryNode &node) {
 	for (auto &modifier : node.modifiers) {
 		if (modifier->type == ResultModifierType::LIMIT_MODIFIER) {
 			auto &limit = modifier->Cast<LimitModifier>();
@@ -1920,7 +1928,7 @@ string SQLiteSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 		    !error_on_multiple_rows.IsNull()) {
 			check_rows = BooleanValue::Get(error_on_multiple_rows);
 		}
-		if (!check_rows || SQLiteReturnsSingleRow(node)) {
+		if (!check_rows || ReturnsSingleRow(node)) {
 			return "(" + WriteQueryNode(node) + ")";
 		}
 		// SQLite returns the first row of a scalar subquery, DuckDB raises an error for more than one row

@@ -1,0 +1,525 @@
+# name: test/sql/storage/attach_view_written_by_sqlite.test
+# description: SQLite evaluates a view over a view that DuckDB cannot bind, unless DuckDB can have written it
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_view_written_by_sqlite.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.a (g VARCHAR, i INTEGER)
+
+statement ok
+INSERT INTO s.a VALUES ('p', 4), ('p', 5), ('q', 10), ('r', 2)
+
+statement ok
+CALL sqlite_query('s', 'create table b (g text, w integer, d date, x real)')
+
+statement ok
+INSERT INTO s.b VALUES ('p', 100, '2023-11-14', 1.5), ('q', 20, '2024-01-02', 0.25), ('r', 3, NULL, NULL)
+
+# DuckDB cannot bind this view, so it sees its numbers as text
+statement ok
+CALL sqlite_query('s', 'create view sums as select g, total(i) as t from a group by g')
+
+# views of another program over it
+statement ok
+CALL sqlite_query('s', 'create view best as select max(t) as m, count(*) as n from sums')
+
+statement ok
+CALL sqlite_query('s',
+	'create view joined as select s.g, b.w from sums s join b on b.g = s.g order by s.t desc limit 1')
+
+statement ok
+CALL sqlite_query('s', 'create view ranks as select g, rank() over (order by t desc) as r from sums')
+
+statement ok
+CALL sqlite_query('s', 'create view label as select ''top '' || max(t) as m from sums')
+
+statement ok
+CALL sqlite_query('s', 'create view with_cte as with x as (select t from sums) select max(t) as m from x')
+
+query TITITT
+SELECT best.m, n, joined.g, w, label.m, with_cte.m FROM s.best, s.joined, s.label, s.with_cte
+----
+10.0	3	q	20	top 10.0	10.0
+
+# DuckDB would have written parentheses around the condition
+statement ok
+CALL sqlite_query('s',
+	'CREATE VIEW bare AS SELECT s.g, w, ''(-(-'' AS n FROM sums AS s INNER JOIN b ON b.g = s.g ORDER BY t DESC LIMIT 1')
+
+query TIT
+FROM s.bare
+----
+q	20	(-(-
+
+# DuckDB gives this name only to a VALUES list
+statement ok
+CALL sqlite_query('s',
+	'create view listed as select max(t) as valueslist from (select t from sums where g <> ''r'') as valueslist')
+
+query T
+FROM s.listed
+----
+10.0
+
+query TI
+SELECT g, r FROM s.ranks ORDER BY r
+----
+q	1
+p	2
+r	3
+
+# the columns keep their names and types
+statement ok
+CALL sqlite_query('s',
+	'create view typed as select b.*, w / 3, w > 5 as big, date(d) as day, null as n
+	 from sums join b using (g) order by t desc')
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE s.typed)
+----
+g	VARCHAR
+w	BIGINT
+d	DATE
+x	DOUBLE
+(w / 3)	DOUBLE
+big	BOOLEAN
+day	DATE
+n	"NULL"
+
+query TITRRTTT
+FROM s.typed
+----
+q	20	2024-01-02	0.25	6.0	true	2024-01-02	NULL
+p	100	2023-11-14	1.5	33.0	true	2023-11-14	NULL
+r	3	NULL	NULL	1.0	false	NULL	NULL
+
+statement ok
+CALL sqlite_query('s', 'create view named(a, b) as select g, t from sums order by t desc limit 1')
+
+query TT
+SELECT a, b FROM s.named
+----
+q	10.0
+
+statement ok
+CALL sqlite_query('s', 'create view repeated(t, t, t_1) as select t, t as u, g from sums order by t desc limit 1')
+
+query TTT
+SELECT t, t_1, t_1_1 FROM s.repeated
+----
+10.0	10.0	q
+
+# a number keeps the text that SQLite gives it
+statement ok
+CALL sqlite_query('s', 'create view large as select total(i) * 0 + 1e100 as t from a')
+
+statement ok
+CALL sqlite_query('s', 'create view largest as select max(t) as m from large')
+
+query TT
+SELECT m, t FROM s.largest, s.large
+----
+1.0e+100	1.0e+100
+
+# values are read and checked as in a table scan
+statement ok
+CALL sqlite_query('s', 'create table u (g text, x, i integer)')
+
+statement ok
+CALL sqlite_query('s', 'insert into u values (''q'', 1e100, 1), (''p'', x''6162'', 1.5)')
+
+statement ok
+CALL sqlite_query('s', 'create view undeclared as select sums.g, x from sums join u using (g) order by t desc')
+
+statement ok
+CALL sqlite_query('s', 'create view checked as select sums.g, i from sums join u using (g) order by t desc')
+
+query TT
+FROM s.undeclared
+----
+q	1.0e+100
+p	ab
+
+statement error
+FROM s.checked
+----
+Invalid type in column "i"
+
+# SQLite computes numbers from these dates, so DuckDB evaluates the views
+statement ok
+CALL sqlite_query('s', 'create view next_day as select sums.g, d + 1 as n from sums join b using (g)')
+
+statement ok
+CALL sqlite_query('s', 'create view days as select d - 1 as n from b, sums union all select d from b')
+
+statement ok
+CALL sqlite_query('s', 'create view mean_day as select avg(d) as m from b, sums')
+
+statement ok
+CALL sqlite_query('s', 'create view mean_days as select avg(d) over () as m from b, sums')
+
+query TTTT
+SELECT max(next_day.n), min(days.n), max(mean_day.m), max(mean_days.m)
+FROM s.next_day, s.days, s.mean_day, s.mean_days
+----
+2024-01-03	2023-11-13	2023-12-08 12:00:00	2023-12-08 12:00:00
+
+statement ok
+CALL sqlite_query('s', 'create view cast_day as select sums.g, cast(d as date) as c from sums join b using (g)')
+
+statement ok
+CALL sqlite_query('s',
+	'create view same_name as with cast_day as (select 1) select max(c) as c from main.cast_day, sums')
+
+query TT
+SELECT max(cast_day.c), max(same_name.c) FROM s.cast_day, s.same_name
+----
+2024-01-02	2024-01-02
+
+# SQLite casts to a number for the name of a type that it does not know
+statement ok
+CREATE TYPE calendar_day AS DATE
+
+statement ok
+CALL sqlite_query('s', 'create view cast_type as select cast(d as calendar_day) as d from b, sums')
+
+statement ok
+CALL sqlite_query('s', 'create view cast_string as select cast(g as string) as g from sums')
+
+statement ok
+CALL sqlite_query('s', 'create view cast_bytes as select cast(g as bytea) as g from sums')
+
+statement ok
+CALL sqlite_query('s', 'create view cast_flag as select cast(''true'' as boolean) as f from sums')
+
+statement ok
+CALL sqlite_query('s', 'create view cast_list as select cast(cast(''[1]'' as integer[]) as text) as l from sums')
+
+query TTTTT
+SELECT max(d), max(cast_string.g), max(cast_bytes.g), max(f), max(l)
+FROM s.cast_type, s.cast_string, s.cast_bytes, s.cast_flag, s.cast_list
+----
+2024-01-02	r	r	true	[1]
+
+statement ok
+CALL sqlite_query('s',
+	'create view casts as select max(cast(t as real)) as r, max(cast(t as text)) as t, max(cast(t as blob)) as b,
+	 max(t is true) as i from sums')
+
+query RTTT
+FROM s.casts
+----
+10.0	9.0	9.0	true
+
+statement ok
+CALL sqlite_query('s', 'create view mixed as select d from b union all select count(*) from sums')
+
+statement ok
+CALL sqlite_query('s', 'create view flagged as select d from b union all select i > 4 from a')
+
+statement ok
+CALL sqlite_query('s', 'create view min_flagged as select min(d) as d from flagged, sums')
+
+statement error
+FROM s.mixed
+----
+Unimplemented type for cast
+
+statement error
+FROM s.min_flagged
+----
+Unimplemented type for cast
+
+# DuckDB evaluates a view that it can have written, also with the text of an older version
+statement ok
+CALL sqlite_query('s',
+	'create view flags as select g, iif(i > 4, ''true'', ''false'') as f, printf(''%d'', i) as o from a')
+
+statement ok
+CREATE VIEW s.by_flag AS SELECT max(g) AS m FROM s.flags WHERE f
+
+statement ok
+CREATE VIEW s.by_number AS SELECT max(g) AS m FROM s.flags WHERE o = 10
+
+statement ok
+CREATE VIEW s.by_text AS SELECT g AS m FROM s.sums WHERE t = '10.0'
+
+statement ok
+CREATE VIEW s.by_list AS WITH c(x) AS (VALUES (1)) SELECT max(g) AS m FROM s.flags, c WHERE f
+
+statement ok
+CREATE VIEW s.max_list AS WITH c(x) AS (VALUES (10), ('2')) SELECT max(x) AS m FROM c, s.sums
+
+query TTTTI
+SELECT by_flag.m, by_number.m, by_text.m, by_list.m, max_list.m
+FROM s.by_flag, s.by_number, s.by_text, s.by_list, s.max_list
+----
+q	q	q	q	10
+
+statement ok
+CALL sqlite_query('s', 'create view integers as select g as h, iif(i > 0, i, 0) as t from a')
+
+statement ok
+CREATE VIEW s.same_text AS SELECT g, h FROM s.sums JOIN s.integers USING (t)
+
+statement ok
+CREATE VIEW s.reused AS SELECT max(g) AS "a b", "a b" AS c FROM s.sums
+
+statement ok
+CREATE VIEW s.half AS SELECT CAST(5 / 2 AS VARCHAR) AS h
+
+statement ok
+CREATE VIEW s.max_half AS SELECT max(g) AS g, max(h) AS h FROM s.sums, s.half
+
+query ITT
+SELECT (SELECT count(*) FROM s.same_text), c, h FROM s.reused, s.max_half
+----
+0	r	2.5
+
+statement ok
+CREATE VIEW s.previous AS SELECT min(p) AS p FROM (SELECT lag(o, 1, 3) OVER (ORDER BY o) AS p FROM s.flags)
+
+query T
+FROM s.previous
+----
+10
+
+statement ok
+CREATE VIEW s.second_name AS SELECT max(t_1) AS m FROM s.repeated
+
+statement ok
+CALL sqlite_query('s', 'create view zero as select total(i) * 0 as "true" from a')
+
+statement ok
+CREATE VIEW s.with_decimal AS SELECT 12345678901234567.5 AS d FROM s.zero
+
+statement ok
+CREATE VIEW s.with_true AS SELECT true AS b FROM s.zero
+
+statement ok
+CALL sqlite_query('s', 'create table e (d date, n integer)')
+
+statement ok
+CALL sqlite_query('s', 'insert into e values (''2024-9-1'', 5), (''2024-10-01'', null)')
+
+statement ok
+CALL sqlite_query('s', 'create view dated as select d from e, sums')
+
+statement ok
+CREATE VIEW s.last_day AS SELECT max(d) AS d FROM s.dated
+
+statement ok
+CALL sqlite_query('s', 'create view filled as select coalesce(n, ''0'') as n from e, sums')
+
+statement ok
+CREATE VIEW s.max_filled AS SELECT max(n) AS n FROM s.filled
+
+query TRTTI
+SELECT m, with_decimal.d, b, last_day.d, max_filled.n
+FROM s.second_name, s.with_decimal, s.with_true, s.last_day, s.max_filled
+----
+10.0	12345678901234567.5	true	2024-10-01	5
+
+statement ok
+CALL sqlite_query('s', 'create view all_items as select total(i) as t, ''x'' as t_1 from a')
+
+statement ok
+CREATE VIEW s.second_of_star AS SELECT t_1 FROM (SELECT t, * FROM s.all_items) AS q
+
+statement ok
+CREATE VIEW s.second_of_join AS SELECT t_1 FROM (SELECT * FROM s.sums, s.all_items) AS q LIMIT 1
+
+statement ok
+CREATE VIEW s.second_of_cte AS WITH w(a, a, a_1) AS (SELECT 'x', t, t_1 FROM s.all_items) SELECT a_1 FROM w
+
+statement ok
+CREATE VIEW s.last_of_name AS SELECT g AS a, t AS a FROM s.sums ORDER BY a DESC LIMIT 1
+
+query TTTTT
+SELECT x.t_1, y.t_1, w.a_1, z.a, z.a_1
+FROM s.second_of_star AS x, s.second_of_join AS y, s.second_of_cte AS w, s.last_of_name AS z
+----
+21.0	21.0	21.0	p	9.0
+
+statement ok
+CREATE VIEW s.one_total AS SELECT (SELECT t FROM s.sums) AS t
+
+statement error
+FROM s.one_total
+----
+More than one row returned by a subquery
+
+statement ok
+CREATE VIEW s.outer_maximum AS SELECT (SELECT max(x.g) FROM s.sums) AS g FROM s.sums AS x
+
+statement error
+FROM s.outer_maximum
+----
+More than one row returned by a subquery
+
+statement ok
+CREATE VIEW s.maximum AS SELECT max(g) AS g FROM s.sums
+
+statement ok
+CREATE VIEW s.first_name AS SELECT first_value(g) OVER (ORDER BY g) AS g FROM s.sums ORDER BY g DESC LIMIT 1
+
+query TT
+FROM s.maximum, s.first_name
+----
+r	p
+
+statement ok
+CREATE TEMP MACRO max(x) AS min(x)
+
+statement ok
+CREATE TEMP MACRO first_value(x) AS last(x)
+
+query TT
+FROM s.maximum, s.first_name
+----
+p	r
+
+statement ok
+DROP MACRO max
+
+statement ok
+DROP MACRO first_value
+
+statement ok
+CALL sqlite_query('s',
+	'CREATE VIEW old_join AS SELECT x.g, y.w FROM sums AS x INNER JOIN b AS y ON ((y.g = x.g)) ORDER BY t DESC LIMIT 1')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW old_cast AS SELECT max(CAST("d" AS "DATE")) AS x FROM sums , b')
+
+statement ok
+CALL sqlite_query('s',
+	'CREATE VIEW old_prefix AS SELECT min(-(CAST(t AS "DOUBLE"))) AS x, max(+(CAST(t AS "DOUBLE"))) AS y, max(~(1)) AS z
+	 FROM sums')
+
+statement ok
+CALL sqlite_query('s', 'CREATE VIEW old_not_in AS SELECT g FROM sums WHERE ((g NOT IN (''p'', ''q'')) OR (g IS NULL))')
+
+statement ok
+CALL sqlite_query('s',
+	'CREATE VIEW old_cte AS WITH w AS (SELECT g, CAST(t AS "DOUBLE") AS x FROM sums)SELECT max(x) AS x FROM w')
+
+query TTRRITR
+SELECT old_join.g, old_cast.x, old_prefix.x, y, z, old_not_in.g, old_cte.x
+FROM s.old_join, s.old_cast, s.old_prefix, s.old_not_in, s.old_cte
+----
+p	2024-01-02	-10.0	10.0	-2	r	10.0
+
+# SQLite evaluates it when it only sorts rows or takes the maximum
+statement ok
+CREATE INDEX x ON s.main.a(i)
+
+statement ok
+CREATE VIEW s.shares AS
+WITH x AS (SELECT g, t FROM s.sums) SELECT (SELECT max(t) FROM x) AS m, g FROM x ORDER BY t DESC LIMIT 1
+
+query TT
+FROM s.shares
+----
+10.0	q
+
+# a view does not read a temporary table of SQLite
+statement ok
+BEGIN
+
+statement ok
+CALL sqlite_query('s', 'create temp table sums (x)')
+
+query TT
+FROM s.shares
+----
+10.0	q
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL sqlite_query('s', 'create view quoted as select total(i) as "a""b" from a where g <> "none" group by g')
+
+statement ok
+CREATE VIEW s.max_quoted AS SELECT max("a""b") AS "a""t", max(t) AS t FROM s.quoted, s.sums
+
+query TT
+FROM s.max_quoted
+----
+10.0	10.0
+
+query T
+SELECT view_name FROM duckdb_views() WHERE database_name = 's' AND contains(sql, 'sqlite_query(') ORDER BY view_name
+----
+all_items
+bare
+best
+casts
+checked
+dated
+filled
+first_name
+flags
+integers
+joined
+label
+large
+largest
+listed
+max_quoted
+maximum
+named
+quoted
+ranks
+repeated
+shares
+sums
+typed
+undeclared
+with_cte
+zero
+
+# statements use the rows of these views, also when they write to the tables of the view
+statement ok
+CREATE TABLE s.copy AS FROM s.joined
+
+query TI
+FROM s.copy
+----
+q	20
+
+query I
+DELETE FROM s.a WHERE g = (SELECT g FROM s.ranks WHERE r = 1)
+----
+1
+
+query TI
+FROM s.joined
+----
+p	100
+
+statement ok
+CALL sqlite_query('s', 'create view numbered as select sums.g, b.w from b left join sums using (g)')
+
+statement ok
+INSERT INTO s.b SELECT 'k', range, NULL, NULL FROM range(5000)
+
+query I
+INSERT INTO s.b SELECT g, w, NULL, NULL FROM s.numbered
+----
+5003
+
+query I
+CREATE OR REPLACE TABLE s.b AS SELECT g, w + 1 AS w FROM s.numbered
+----
+10006
+
+query III
+SELECT count(*), count(g), sum(w) FROM s.numbered
+----
+10006	4	25005252

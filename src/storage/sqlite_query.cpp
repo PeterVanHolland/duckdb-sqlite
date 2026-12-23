@@ -142,6 +142,7 @@ static unique_ptr<FunctionData> SQLiteQueryBind(ClientContext &context, TableFun
 	auto column_names = ExtractColumnNames(input, column_types);
 	result->preliminary_queries = ExtractStringList(input, "preliminary_queries");
 	result->clear_catalog_cache = SQLiteQueryFlag(input, "clear_catalog_cache");
+	result->check_integers = SQLiteQueryFlag(input, "check_integers");
 
 	auto &con = transaction.GetDB(context);
 	bool suppress_output = SQLiteQueryFlag(input, "suppress_output");
@@ -229,6 +230,7 @@ static FunctionSignature SQLiteQuerySignature() {
 		    options.Add("suppress_output", LogicalType::BOOLEAN);
 		    options.Add("clear_catalog_cache", LogicalType::BOOLEAN);
 		    options.Add("modifies_database", LogicalType::BOOLEAN);
+		    options.Add("check_integers", LogicalType::BOOLEAN);
 	    });
 	return signature;
 }

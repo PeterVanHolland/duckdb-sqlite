@@ -47,7 +47,7 @@ SELECT opens FROM opening_hours;
 -- 09:30:00.5
 ```
 
-DuckDB reads a view with the SQL that the file stores. When DuckDB cannot bind that SQL, for example because it calls a function that only SQLite has, SQLite evaluates the view and all its columns are `VARCHAR`. SQLite also evaluates a view that reads only such views when SQLite can run it, the view returns only `VARCHAR` columns, only sorts, groups or compares columns or takes their `min` or `max`, and has no CTE and no subquery in `FROM`. Such a view sorts and compares by the rules of SQLite, which puts `NULL` first in ascending order. DuckDB evaluates every other view over such a view that it can bind and can still compare its numbers as text.
+DuckDB reads a view with the SQL that the file stores. When DuckDB cannot bind that SQL, for example because it calls a function that only SQLite has, SQLite evaluates the view and all its columns are `VARCHAR`. SQLite also evaluates a view over such a view, because DuckDB would compare its numbers as text. The columns then keep the names and types that DuckDB gives them, and the view sorts and compares by the rules of SQLite, which puts `NULL` first in ascending order and uses the collation of a column. DuckDB still evaluates a view that SQLite cannot run, a view with a date that SQLite would compute as a number (`d + 1`, `avg(d)`), a view with a cast to a type that SQLite does not have (`CAST(d AS DATE)`), and a view that DuckDB can have written, unless the views that it reads have only `VARCHAR` columns and it only sorts, groups, counts or ranks their rows or takes the `min` or `max`.
 
 ## Opening SQLite Databases Directly
 
@@ -208,6 +208,7 @@ Statements without a result (e.g. DDL) return the number of changed rows. The fu
 * `preliminary_queries` - statements that are executed (in the same transaction) before the query
 * `return_changed_rows` / `suppress_output` - report the number of changed rows like a DuckDB DML statement does / report no result, like a DDL statement
 * `clear_catalog_cache` - remove the cached catalog entries of the transaction after executing the statement (e.g. after DDL)
+* `check_integers` - raise an error for a number with a fraction in a result column of an integer type, like the table scan does, instead of rounding it
 * `modifies_database` - the query writes to the database (e.g. `INSERT ... RETURNING` with `column_types`). Statements are checked against the transaction like DuckDB statements (e.g. a read-only transaction cannot write) - whether a statement writes is determined by SQLite when the query is prepared when it is bound, statements without a result are assumed to write
 
 `EXPLAIN` shows the SQL of the query.
