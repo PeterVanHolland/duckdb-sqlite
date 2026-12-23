@@ -1505,6 +1505,15 @@ static string SQLiteComparisonOperator(ExpressionType type) {
 	}
 }
 
+//! Whether SQLite compares a value of a type with one of the target type as numbers
+static bool SQLiteIsNumericComparison(const LogicalType &type, const LogicalType &target) {
+	auto repr = SQLiteGetRepresentation(type);
+	auto target_repr = SQLiteGetRepresentation(target);
+	return (repr == SQLiteRepresentation::INTEGER || repr == SQLiteRepresentation::REAL) &&
+	       (target_repr == SQLiteRepresentation::INTEGER || target_repr == SQLiteRepresentation::REAL) &&
+	       type.id() != LogicalTypeId::BOOLEAN && target.id() != LogicalTypeId::BOOLEAN;
+}
+
 vector<string> SQLiteSQLWriter::WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands) {
 	vector<Value> values(operands.size());
 	vector<bool> is_constant(operands.size());
@@ -1541,11 +1550,7 @@ vector<string> SQLiteSQLWriter::WriteComparisonOperands(const vector<reference<c
 			continue;
 		}
 		auto expr_str = WriteExpression(operands[i].get());
-		auto repr = SQLiteGetRepresentation(types[i]);
-		bool numeric = (repr == SQLiteRepresentation::INTEGER || repr == SQLiteRepresentation::REAL) &&
-		               (target_repr == SQLiteRepresentation::INTEGER || target_repr == SQLiteRepresentation::REAL) &&
-		               types[i].id() != LogicalTypeId::BOOLEAN && target.id() != LogicalTypeId::BOOLEAN;
-		if (types[i] == target || numeric) {
+		if (types[i] == target || SQLiteIsNumericComparison(types[i], target)) {
 			// SQLite compares integers and reals by their numeric value
 			result.push_back(expr_str);
 		} else {
@@ -3625,6 +3630,35 @@ string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref) {
 	return result + " FROM " + table_name + ") AS " + binding;
 }
 
+void SQLiteSQLWriter::VerifyJoinColumns(const JoinRef &join) {
+	auto get_types = [&](TableRef &ref) {
+		SelectNode probe;
+		probe.select_list.push_back(make_uniq<StarExpression>());
+		probe.from_table = ref.Copy();
+		vector<string> names;
+		auto types = InferQueryTypes(probe, &names);
+		if (types.empty()) {
+			throw SQLitePushdownNotSupported("cannot determine the columns of a join");
+		}
+		case_insensitive_map_t<LogicalType> result;
+		for (idx_t i = 0; i < types.size(); i++) {
+			result.emplace(names[i], types[i]);
+		}
+		return result;
+	};
+	auto left_types = get_types(*join.left);
+	auto &names = join.using_columns;
+	for (auto &right : get_types(*join.right)) {
+		auto left = left_types.find(right.first);
+		bool is_compared =
+		    names.empty() || std::find(names.begin(), names.end(), Identifier(right.first)) != names.end();
+		if (is_compared && left != left_types.end() && left->second != right.second &&
+		    !SQLiteIsNumericComparison(left->second, right.second)) {
+			throw SQLitePushdownNotSupported("join of columns with other types");
+		}
+	}
+}
+
 string SQLiteSQLWriter::WriteTableRef(const TableRef &ref) {
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE:
@@ -3633,6 +3667,9 @@ string SQLiteSQLWriter::WriteTableRef(const TableRef &ref) {
 		auto &join = ref.Cast<JoinRef>();
 		if (!join.alias.empty() || !join.column_name_alias.empty()) {
 			throw SQLitePushdownNotSupported("aliased join");
+		}
+		if (join.ref_type == JoinRefType::NATURAL || !join.using_columns.empty()) {
+			VerifyJoinColumns(join);
 		}
 		if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
 			// a SEMI / ANTI join filters the left side - which keeps the name it is bound to

@@ -27,6 +27,7 @@ class ColumnDefinition;
 class ColumnRefExpression;
 class DeleteQueryNode;
 class ExpressionListRef;
+class JoinRef;
 class OnConflictInfo;
 class ViewCatalogEntry;
 class FunctionArgument;
@@ -191,6 +192,8 @@ private:
 	//! The name of the (single) result column of a query
 	string GetResultColumnName(const QueryNode &node);
 
+	//! SQLite compares the columns of a NATURAL or USING join without a conversion
+	void VerifyJoinColumns(const JoinRef &join);
 	string WriteTableRef(const TableRef &ref);
 	string WriteBaseTableRef(const BaseTableRef &ref);
 	//! Rename the columns of a relation (SQLite has no column alias lists for relations)
