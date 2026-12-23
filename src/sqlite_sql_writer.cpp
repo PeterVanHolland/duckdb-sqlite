@@ -1610,12 +1610,41 @@ string SQLiteSQLWriter::WriteOperator(const OperatorExpression &op) {
 
 string SQLiteSQLWriter::WriteCase(const CaseExpression &case_expr) {
 	vector<reference<const ParsedExpression>> results;
+	for (auto &check : case_expr.SimpleChecks()) {
+		results.push_back(*check.then_expr);
+	}
 	for (auto &check : case_expr.CaseChecks()) {
 		results.push_back(*check.then_expr);
 	}
 	results.push_back(case_expr.Else());
 	auto type = CommonType(results);
 	string result = "(CASE";
+	string operand;
+	// SQLite compares an integer with another number without rounding it
+	auto compares_integer = [&](const ParsedExpression &expr, const ParsedExpression &other) {
+		Value constant;
+		return SQLiteIsIntegerType(RequireType(expr)) &&
+		       SQLiteGetRepresentation(RequireType(other)) == SQLiteRepresentation::REAL &&
+		       !SQLiteCapabilities::TryGetConstantValue(expr, constant);
+	};
+	for (auto &check : case_expr.SimpleChecks()) {
+		auto &when = check.when[0];
+		if (check.when.size() > 1 || when.comparison_type != ExpressionType::COMPARE_EQUAL) {
+			throw SQLitePushdownNotSupported("CASE with other comparisons");
+		}
+		if (compares_integer(*case_expr.CaseOperand(), *when.expression) ||
+		    compares_integer(*when.expression, *case_expr.CaseOperand())) {
+			throw SQLitePushdownNotSupported("CASE that compares an integer with another number");
+		}
+		auto written = WriteComparisonOperands({*case_expr.CaseOperand(), *when.expression});
+		if (operand.empty()) {
+			operand = written[0];
+			result += " " + operand;
+		} else if (operand != written[0]) {
+			throw SQLitePushdownNotSupported("CASE that compares its operand as different types");
+		}
+		result += " WHEN " + written[1] + " THEN " + WriteAs(*check.then_expr, type);
+	}
 	for (auto &check : case_expr.CaseChecks()) {
 		result += " WHEN " + WriteCondition(*check.when_expr);
 		result += " THEN " + WriteAs(*check.then_expr, type);
@@ -1812,16 +1841,10 @@ string SQLiteSQLWriter::GetResultColumnName(const QueryNode &node) {
 			throw SQLitePushdownNotSupported("subquery with more than one column");
 		}
 		auto &expr = *select.select_list[0];
-		if (!expr.GetAlias().empty()) {
-			return expr.GetAlias().GetIdentifierName();
-		}
-		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-			return expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
-		}
 		if (expr.GetExpressionClass() == ExpressionClass::STAR) {
 			throw SQLitePushdownNotSupported("subquery with a star");
 		}
-		return expr.ToString();
+		return expr.GetName().GetIdentifierName();
 	}
 	case QueryNodeType::SET_OPERATION_NODE:
 		return GetResultColumnName(*node.Cast<SetOperationNode>().children[0]);
@@ -3898,13 +3921,7 @@ string SQLiteSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 
 //! The name of a result column of a SELECT
 static string SQLiteSelectEntryName(const ParsedExpression &expr) {
-	if (!expr.GetAlias().empty()) {
-		return expr.GetAlias().GetIdentifierName();
-	}
-	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-		return expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
-	}
-	return expr.ToString();
+	return expr.GetName().GetIdentifierName();
 }
 
 //! A condition that is moved into the select list is converted to BOOLEAN
@@ -4277,7 +4294,7 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 		} else if (select_expr.GetExpressionClass() != ExpressionClass::STAR &&
 		           select_expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
 			// name the column the way DuckDB does - so that references to the column by name work
-			result += " AS " + WriteIdentifier(select_expr.ToString());
+			result += " AS " + WriteIdentifier(select_expr.GetName());
 		}
 	}
 	if (node.from_table && node.from_table->type != TableReferenceType::EMPTY_FROM) {
@@ -4558,7 +4575,7 @@ string SQLiteSQLWriter::WriteReturningList(const vector<unique_ptr<ParsedExpress
 		if (!expr.GetAlias().empty()) {
 			result += " AS " + WriteIdentifier(expr.GetAlias());
 		} else if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
-			result += " AS " + WriteIdentifier(expr.ToString());
+			result += " AS " + WriteIdentifier(expr.GetName());
 		}
 	}
 	unqualified_columns = false;
