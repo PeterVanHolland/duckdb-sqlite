@@ -13,7 +13,7 @@ CREATE TABLE s.orders (i INTEGER)
 foreach name orders_log orders_view orders_index numbers
 
 statement ok
-CALL sqlite_query('s', 'create trigger ${name} after insert on orders begin select 1; end')
+CALL sqlite_query('s', 'create trigger {name} after insert on orders begin select 1; end')
 
 endloop
 
