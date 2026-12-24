@@ -228,6 +228,7 @@ optional_ptr<CatalogEntry> SQLiteSchemaEntry::CreateView(CatalogTransaction tran
 	}
 	auto &sqlite_transaction = GetSQLiteTransaction(transaction);
 	sqlite_transaction.GetDB(transaction.GetContext()).Execute(GetCreateViewSQL(info));
+	sqlite_transaction.ClearTableEntry(info.GetViewName().GetIdentifierName());
 	return GetEntry(transaction, CatalogType::VIEW_ENTRY, info.GetViewName());
 }
 

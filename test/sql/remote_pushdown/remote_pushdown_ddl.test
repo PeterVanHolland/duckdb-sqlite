@@ -69,6 +69,16 @@ SELECT * FROM {db}.t3 ORDER BY i
 2	TWO
 3	NULL
 
+query I
+CREATE OR REPLACE TABLE {db}.t3 AS SELECT max(i, 2) AS m FROM {db}.t
+----
+1
+
+query T
+SELECT m FROM {db}.t3
+----
+[3, 2]
+
 # CREATE VIEW
 statement ok
 CREATE VIEW {db}.v1 AS SELECT i, v FROM {db}.t WHERE i > 1
