@@ -351,6 +351,28 @@ void SQLiteSQLWriter::QualifyTables(QueryNode &node, const Identifier &catalog_n
 	});
 }
 
+void SQLiteSQLWriter::UnqualifyTables(QueryNode &node) {
+	// in SQLite a CTE is visible in its whole query, also in its own definition and in the ones before it
+	reference_set_t<BaseTableRef> cte_named_tables;
+	ParsedExpressionIterator::EnumerateQueryNodes(node, [&](QueryNode &query) {
+		auto &ctes = query.cte_map.map;
+		if (ctes.empty()) {
+			return;
+		}
+		SQLiteWalkBaseTables(query, identifier_set_t(), [&](BaseTableRef &base, const identifier_set_t &) {
+			if (ctes.find(base.Table()) != ctes.end()) {
+				cte_named_tables.insert(base);
+			}
+		});
+	});
+	SQLiteWalkBaseTables(node, identifier_set_t(), [&](BaseTableRef &base, const identifier_set_t &) {
+		auto &name = base.GetQualifiedName();
+		if (name.Path().size() == 2 && name.Schema() == DEFAULT_SCHEMA && cte_named_tables.count(base) == 0) {
+			base.SetQualifiedName(QualifiedName(name.Name()));
+		}
+	});
+}
+
 optional_ptr<SQLiteTableEntry> SQLiteSQLWriter::LookupTable(const BaseTableRef &ref) {
 	return LookupTable(ref.GetQualifiedName());
 }

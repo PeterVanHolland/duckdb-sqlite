@@ -1,6 +1,7 @@
 #include "storage/sqlite_schema_entry.hpp"
 #include "storage/sqlite_table_entry.hpp"
 #include "storage/sqlite_transaction.hpp"
+#include "sqlite_sql_writer.hpp"
 #include "duckdb/catalog/dependency_list.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
@@ -206,6 +207,7 @@ string GetCreateViewSQL(CreateViewInfo &info) {
 	}
 	sql += "AS ";
 	auto sqlite_query = unique_ptr_cast<SQLStatement, SelectStatement>(info.query->Copy());
+	SQLiteSQLWriter::UnqualifyTables(*sqlite_query->node);
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    *sqlite_query->node, [](unique_ptr<ParsedExpression> &child) { RewriteDuckDBOperatorsForSQLite(*child); });
 	sql += sqlite_query->ToString();

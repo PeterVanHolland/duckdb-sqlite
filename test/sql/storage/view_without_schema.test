@@ -1,0 +1,133 @@
+# name: test/sql/storage/view_without_schema.test
+# description: SQLite can attach a file with the views of DuckDB under another name
+# group: [storage]
+
+require sqlite_scanner
+
+foreach pushdown false true
+
+statement ok
+SET sqlite_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH '{TEST_DIR}/view_without_schema_{pushdown}.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.t(i INTEGER)
+
+statement ok
+INSERT INTO s.t VALUES (1), (2)
+
+statement ok
+CREATE TABLE s."other table"(i INTEGER)
+
+statement ok
+INSERT INTO s."other table" VALUES (2), (3)
+
+statement ok
+CREATE VIEW s.v_table AS SELECT i FROM s.main.t
+
+statement ok
+CREATE VIEW s.v_join AS SELECT a.i FROM s.main.t AS a JOIN s.main."other table" AS b ON a.i = b.i
+
+statement ok
+CREATE VIEW s.v_subquery AS
+SELECT i FROM s.main.t WHERE EXISTS (SELECT 1 FROM s.main."other table" AS o WHERE o.i = t.i)
+
+statement ok
+CREATE VIEW s.v_cte AS WITH c AS (SELECT i FROM s.main.t) SELECT i + (SELECT max(i) FROM s.main.t) AS i FROM c
+
+statement ok
+CREATE VIEW s.v_view AS SELECT i FROM s.main.v_table
+
+# the CTE is not visible outside of the subquery
+statement ok
+CREATE VIEW s.v_inner_cte AS SELECT i FROM s.main.t WHERE EXISTS (WITH t AS (SELECT 1) FROM t)
+
+statement ok
+DETACH s
+
+# within a transaction the queries have the same connection to SQLite
+statement ok
+ATTACH ':memory:' AS m (TYPE SQLITE)
+
+statement ok
+BEGIN
+
+statement ok
+FROM sqlite_query('m', 'ATTACH ''{TEST_DIR}/view_without_schema_{pushdown}.db'' AS aux')
+
+foreach view v_table v_view v_inner_cte
+
+query I
+FROM sqlite_query('m', 'SELECT i FROM aux.{view} ORDER BY i')
+----
+1
+2
+
+endloop
+
+foreach view v_join v_subquery
+
+query I
+FROM sqlite_query('m', 'SELECT i FROM aux.{view}')
+----
+2
+
+endloop
+
+query I
+FROM sqlite_query('m', 'SELECT i FROM aux.v_cte ORDER BY i')
+----
+3
+4
+
+statement ok
+COMMIT
+
+statement ok
+DETACH m
+
+endloop
+
+statement ok
+SET sqlite_enable_remote_pushdown = false
+
+# a table with the name of a CTE keeps its schema
+statement ok
+ATTACH '{TEST_DIR}/view_without_schema_cte.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.t(i INTEGER)
+
+statement ok
+INSERT INTO s.t VALUES (1), (2)
+
+statement ok
+CREATE VIEW s.v_table AS WITH t AS (SELECT 10 AS i) SELECT a.i FROM s.main.t AS a, t AS b
+
+statement ok
+CREATE VIEW s.v_inside AS WITH t AS (SELECT i FROM s.main.t) SELECT i FROM t
+
+statement ok
+CREATE VIEW s.v_before AS WITH c AS (SELECT i FROM s.main.t), t AS (SELECT 10 AS i) SELECT c.i FROM c, t
+
+statement ok
+CREATE VIEW s.v_nested AS
+SELECT q.i FROM (WITH c AS (SELECT i FROM s.main.t), t AS (SELECT i FROM s.main.t) SELECT c.i FROM c JOIN t USING (i)) q
+
+foreach view v_table v_inside v_before v_nested
+
+query I
+SELECT i FROM s.{view} ORDER BY i
+----
+1
+2
+
+query I
+FROM sqlite_query('s', 'SELECT i FROM {view} ORDER BY i')
+----
+1
+2
+
+endloop

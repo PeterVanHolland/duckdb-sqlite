@@ -102,6 +102,9 @@ public:
 
 	//! Collect the names of all CTEs defined anywhere in the query
 	static void CollectCTENames(QueryNode &node, identifier_set_t &cte_names);
+	//! Drop the schema of the tables that a view reads, except for tables with the name of a CTE (SQLite cannot attach
+	//! a file under another name if a view reads from "main")
+	static void UnqualifyTables(QueryNode &node);
 	//! Qualify all base table references with the catalog name again (the optimizer strips it before pushdown), so
 	//! that the query can be bound by DuckDB itself - except for references to the CTEs that are visible where they are
 	//! (cte_names are the CTEs that are visible to the query)
