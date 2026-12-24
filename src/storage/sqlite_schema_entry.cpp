@@ -13,8 +13,17 @@
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression_binder/check_binder.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "sqlite_sql_writer.hpp"
+#include "storage/sqlite_capabilities.hpp"
 
 namespace duckdb {
 
@@ -28,8 +37,163 @@ SQLiteTransaction &GetSQLiteTransaction(CatalogTransaction transaction) {
 	return transaction.transaction->Cast<SQLiteTransaction>();
 }
 
+//! Writes a CHECK constraint with LIKE, GLOB and // in the SQL of SQLite
+class SQLiteCheckWriter {
+public:
+	SQLiteCheckWriter(ClientContext &context, const CreateTableInfo &info, const Constraint &constraint)
+	    : context(context), info(info), constraint(constraint) {
+	}
+
+	string Write() {
+		auto check = constraint.Copy();
+		auto &expression = check->Cast<CheckConstraint>().expression;
+		RewriteOperators(*expression);
+		for (auto &column : matched_columns) {
+			// GLOB reads a string up to its first NUL character
+			vector<unique_ptr<ParsedExpression>> code_point;
+			code_point.push_back(make_uniq<ConstantExpression>(Literal::Integer(0)));
+			vector<unique_ptr<ParsedExpression>> arguments;
+			arguments.push_back(std::move(column));
+			arguments.push_back(make_uniq<FunctionExpression>(Identifier("char"), std::move(code_point)));
+			auto position = make_uniq<FunctionExpression>(Identifier("instr"), std::move(arguments));
+			auto no_nul = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL, std::move(position),
+			                                              make_uniq<ConstantExpression>(Literal::Integer(0)));
+			expression = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(expression),
+			                                              std::move(no_nul));
+		}
+		return check->ToString();
+	}
+
+private:
+	[[noreturn]] void Unsupported(const string &reason) {
+		throw BinderException("SQLite tables do not support the constraint %s - %s", constraint.ToString(), reason);
+	}
+
+	//! Binds a part of the constraint without the conversion to a BOOLEAN
+	unique_ptr<Expression> Bind(const ParsedExpression &expr) {
+		auto binder = Binder::CreateBinder(context);
+		physical_index_set_t bound_columns;
+		CheckBinder check_binder(*binder, context, info.GetTableName(), info.columns, bound_columns);
+		check_binder.target_type = LogicalType::INVALID;
+		return check_binder.Bind(expr);
+	}
+
+	//! Binds a call of a built-in function, a macro and a named argument are refused
+	unique_ptr<Expression> BindBuiltIn(const FunctionExpression &func) {
+		for (auto &argument : func.GetArguments()) {
+			if (argument.HasName()) {
+				Unsupported("a named argument");
+			}
+		}
+		auto bound = Bind(func);
+		auto built_in = func.Copy();
+		built_in->Cast<FunctionExpression>().SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA),
+		                                                      func.FunctionName());
+		if (!Expression::Equals(*bound, *Bind(*built_in))) {
+			Unsupported(func.FunctionName().GetIdentifierName() + " is a macro or a function of the user");
+		}
+		return bound;
+	}
+
+	//! SQLite's LIKE ignores the case of ASCII letters, a LIKE or GLOB of a column is written as a GLOB
+	void RewriteLike(FunctionExpression &func, const string &name) {
+		auto bound = BindBuiltIn(func);
+		auto &arguments = func.GetArgumentsMutable();
+		Value pattern;
+		Value escape;
+		for (idx_t i = 1; i < arguments.size(); i++) {
+			auto &value = i == 1 ? pattern : escape;
+			if (!SQLiteCapabilities::TryGetConstantValue(arguments[i].GetExpression(), value) || value.IsNull() ||
+			    value.type().id() != LogicalTypeId::VARCHAR) {
+				Unsupported("the pattern is not a constant string");
+			}
+		}
+		auto &pattern_str = StringValue::Get(pattern);
+		string escape_str = arguments.size() > 2 ? StringValue::Get(escape) : string();
+		string glob_pattern;
+		if (name == "~~~") {
+			// as the remote pushdown, classes and escapes differ
+			if (pattern_str.find_first_of("[]\\?") != string::npos) {
+				Unsupported("SQLite matches the pattern differently");
+			}
+			glob_pattern = pattern_str;
+		} else if (escape_str.size() > 1 ||
+		           !SQLiteLikeToGlob(pattern_str, !escape_str.empty(), escape_str.empty() ? '\0' : escape_str[0],
+		                             glob_pattern)) {
+			Unsupported("SQLite matches the pattern differently");
+		}
+		auto &column = arguments[0].GetExpression();
+		if (column.GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+		    bound->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+		    bound->Cast<BoundFunctionExpression>().GetChildren()[0]->GetExpressionClass() !=
+		        ExpressionClass::BOUND_REF) {
+			// SQLite computes an expression by its own rules and GLOB knows no collation
+			Unsupported("the string must be a column without a collation");
+		}
+		if (matched_names.insert(column.ToString()).second) {
+			matched_columns.push_back(column.Copy());
+		}
+		arguments.erase(arguments.begin() + 2, arguments.end());
+		arguments[1].GetExpressionMutable() = make_uniq<ConstantExpression>(Literal::String(glob_pattern));
+		func.SetFunctionName(name[0] == '!' || StringUtil::StartsWith(name, "not_") ? "NOT GLOB" : "GLOB");
+		func.IsOperatorMutable() = true;
+	}
+
+	//! SQLite divides two integers like DuckDB, but yields NULL for a zero divisor and does not overflow
+	void RewriteIntegerDivision(FunctionExpression &func) {
+		auto bound = BindBuiltIn(func);
+		auto &arguments = func.GetArgumentsMutable();
+		int64_t divisor;
+		auto &dividend = arguments[0].GetExpression();
+		bool supported = dividend.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		                 Bind(dividend)->GetExpressionClass() == ExpressionClass::BOUND_REF &&
+		                 SQLiteCapabilities::TryGetIntegerLiteral(arguments[1].GetExpression(), divisor) &&
+		                 divisor != 0 && divisor != -1;
+		ExpressionIterator::EnumerateChildren(*bound, [&](const Expression &child) {
+			supported = supported && SQLiteUtils::ToSQLiteType(child.GetReturnType()) == LogicalType::BIGINT;
+		});
+		if (!supported) {
+			Unsupported("an integer division needs an integer column and a constant divisor other than 0 and -1");
+		}
+		// a CAST of SQLite cuts a number off, the one of DuckDB rounds it
+		arguments[1].GetExpressionMutable() = make_uniq<ConstantExpression>(Literal::Integer(divisor));
+		func.SetFunctionName("/");
+		func.IsOperatorMutable() = true;
+	}
+
+	void RewriteOperators(ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			static const case_insensitive_set_t LIKE_FUNCTIONS = {"~~", "!~~", "~~~", "like_escape", "not_like_escape"};
+			static const case_insensitive_set_t ILIKE_FUNCTIONS = {"~~*", "!~~*", "ilike_escape", "not_ilike_escape"};
+			static const case_insensitive_set_t SQLITE_OPERATORS = {"+", "-", "*",  "/",  "%", "||",
+			                                                        "&", "|", "<<", ">>", "~", "->>"};
+			auto &func = expr.Cast<FunctionExpression>();
+			auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+			if (LIKE_FUNCTIONS.count(name) > 0) {
+				RewriteLike(func, name);
+			} else if (ILIKE_FUNCTIONS.count(name) > 0) {
+				Unsupported("SQLite has no ILIKE");
+			} else if (name == "//") {
+				RewriteIntegerDivision(func);
+			} else if (func.IsOperator() && SQLITE_OPERATORS.count(name) == 0) {
+				Unsupported("SQLite has no operator " + name);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { RewriteOperators(child); });
+	}
+
+private:
+	ClientContext &context;
+	const CreateTableInfo &info;
+	const Constraint &constraint;
+	vector<unique_ptr<ParsedExpression>> matched_columns;
+	unordered_set<string> matched_names;
+};
+
 //! As TableCatalogEntry::ColumnsToSQL, with the names quoted for SQLite, which has keywords that DuckDB does not
-static string SQLiteColumnsToSQL(const ColumnList &columns, const vector<unique_ptr<Constraint>> &constraints) {
+static string SQLiteColumnsToSQL(ClientContext &context, CreateTableInfo &info) {
+	auto &columns = info.columns;
+	auto &constraints = info.constraints;
 	logical_index_set_t not_null_columns;
 	logical_index_set_t unique_columns;
 	logical_index_set_t pk_columns;
@@ -59,9 +223,16 @@ static string SQLiteColumnsToSQL(const ColumnList &columns, const vector<unique_
 			    foreign_key.info.type == ForeignKeyType::FK_TYPE_SELF_REFERENCE_TABLE) {
 				extra_constraints.push_back(constraint->ToString());
 			}
+		} else if (constraint->type == ConstraintType::CHECK) {
+			extra_constraints.push_back(SQLiteCheckWriter(context, info, *constraint).Write());
 		} else {
 			extra_constraints.push_back(constraint->ToString());
 		}
+	}
+	// the CHECK constraints are bound with the types of the statement, the columns are written with those of SQLite
+	for (idx_t i = 0; i < columns.LogicalColumnCount(); i++) {
+		auto &col = columns.GetColumnMutable(LogicalIndex(i));
+		col.SetType(SQLiteUtils::ToSQLiteType(col.GetType()));
 	}
 	vector<string> definitions;
 	for (auto &column : columns.Logical()) {
@@ -88,19 +259,14 @@ static string SQLiteColumnsToSQL(const ColumnList &columns, const vector<unique_
 	return "(" + StringUtil::Join(definitions, ", ") + ")";
 }
 
-string GetCreateTableSQL(CreateTableInfo &info) {
-	for (idx_t i = 0; i < info.columns.LogicalColumnCount(); i++) {
-		auto &col = info.columns.GetColumnMutable(LogicalIndex(i));
-		col.SetType(SQLiteUtils::ToSQLiteType(col.GetType()));
-	}
-
+string GetCreateTableSQL(ClientContext &context, CreateTableInfo &info) {
 	std::stringstream ss;
 	ss << "CREATE TABLE ";
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 		ss << "IF NOT EXISTS ";
 	}
 	ss << SQLiteUtils::WriteOptionallyQuoted(info.GetTableName().GetIdentifierName());
-	ss << SQLiteColumnsToSQL(info.columns, info.constraints);
+	ss << SQLiteColumnsToSQL(context, info);
 	ss << ";";
 	return ss.str();
 }
@@ -118,12 +284,21 @@ optional_ptr<CatalogEntry> SQLiteSchemaEntry::CreateTable(CatalogTransaction tra
 	auto &sqlite_transaction = GetSQLiteTransaction(transaction);
 	auto &base_info = info.Base();
 	auto table_name = base_info.GetTableName();
+	auto &context = transaction.GetContext();
+	if (base_info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
+		// SQLite does nothing for a table or view of the name
+		auto existing = GetEntry(transaction, CatalogType::TABLE_ENTRY, table_name);
+		if (existing && existing->type != CatalogType::INDEX_ENTRY) {
+			return existing;
+		}
+	}
+	auto create_sql = GetCreateTableSQL(context, base_info);
 	if (base_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 		// CREATE OR REPLACE - drop any existing entries first (if any)
-		TryDropEntry(transaction.GetContext(), CatalogType::TABLE_ENTRY, table_name.GetIdentifierName());
+		TryDropEntry(context, CatalogType::TABLE_ENTRY, table_name.GetIdentifierName());
 	}
 
-	sqlite_transaction.GetDB(transaction.GetContext()).Execute(GetCreateTableSQL(base_info));
+	sqlite_transaction.GetDB(context).Execute(create_sql);
 	return GetEntry(transaction, CatalogType::TABLE_ENTRY, table_name);
 }
 
