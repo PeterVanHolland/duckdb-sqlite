@@ -1035,7 +1035,15 @@ static string SQLiteWriteDouble(double value, bool &exact) {
 		}
 	}
 	snprintf(buffer, sizeof(buffer), "%.*g", precision, value);
-	string result(buffer);
+	// snprintf writes the decimal point of the C locale of the process, which can be a comma or several bytes
+	string result;
+	for (auto c : string(buffer)) {
+		if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == 'e') {
+			result += c;
+		} else if (result.empty() || result.back() != '.') {
+			result += '.';
+		}
+	}
 	if (result.find_first_of(".eE") == string::npos) {
 		// SQLite reads literals without a decimal point or exponent as integers
 		result += ".0";
