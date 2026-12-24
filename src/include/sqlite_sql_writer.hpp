@@ -212,11 +212,16 @@ private:
 	string WriteDivision(const ParsedExpression &left, const ParsedExpression &right, bool integer_division,
 	                     const string &overflow_minimum = string());
 	string WriteLike(const string &name, const vector<FunctionArgument> &children);
+	//! The match of a string with a GLOB pattern without character classes - empty if SQLite cannot compute it for a
+	//! string with a NUL byte, prefix is then a GLOB for the characters before the first wildcard
+	string WriteGlob(const string &str, const string &pattern, string &prefix);
 	string WriteWindow(const WindowExpression &window);
 	string WriteOperator(const OperatorExpression &op);
 	string WriteCase(const CaseExpression &case_expr);
 	//! Writes an expression that is used as a condition - converted to BOOLEAN like DuckDB does
 	string WriteCondition(const ParsedExpression &expr);
+	//! Writes the condition of a WHERE, ON or HAVING clause
+	string WriteFilter(const ParsedExpression &expr);
 	string WriteSubquery(const SubqueryExpression &subquery);
 	//! Verify that SQLite can evaluate a (correlated) subquery efficiently
 	void VerifyCorrelatedSubquery(const QueryNode &node);
@@ -252,6 +257,11 @@ private:
 	//! Rewritten copies of query nodes - kept alive while writing, the type cache refers to their expressions
 	vector<unique_ptr<QueryNode>> owned_nodes;
 	vector<unique_ptr<TableRef>> owned_refs;
+	//! The terms of the WHERE, ON and HAVING clauses that are being written - the expressions that AND, OR and NOT
+	//! connect
+	unordered_set<const ParsedExpression *> filter_terms;
+	//! Whether the LIKE that is being written is one of them
+	bool like_is_filter_term = false;
 	//! Whether the query of a CREATE TABLE AS is written - its constructs must be translated whatever types they
 	//! operate on
 	bool create_table_as = false;

@@ -475,16 +475,16 @@ SELECT i, hex(s), bit_length(s), to_base64(encode(s)), from_base64(to_base64(enc
 
 endloop
 
-# LIKE with a constant pattern is serialized as a (case sensitive) GLOB
+# LIKE with a constant pattern that is a prefix is serialized as a (case sensitive) GLOB
 query II
 EXPLAIN SELECT i FROM s.t WHERE s LIKE 'a\_b%' ESCAPE '\'
 ----
 physical_plan	<REGEX>:(?s).*Sqlite Query.*\("s" GLOB 'a_b\*'\).*
 
 query II
-EXPLAIN SELECT i FROM s.t WHERE s LIKE '%*%'
+EXPLAIN SELECT i FROM s.t WHERE s LIKE '*%'
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*\("s" GLOB '\*\[\*\]\*'\).*
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\("s" GLOB '\[\*\]\*'\).*
 
 # non-constant patterns, ILIKE and Unicode case conversion use the functions of the extension
 query II
