@@ -17,10 +17,10 @@ struct CreateViewInfo;
 
 //! The CREATE TABLE statement for a (bound) table definition - the column types are converted to SQLite types
 string GetCreateTableSQL(CreateTableInfo &info);
-//! The CREATE VIEW statement for a view definition (written in DuckDB's SQL dialect)
-string GetCreateViewSQL(CreateViewInfo &info);
 //! DuckDB ends the SQL of its views with this comment, another program can write the same SQL with another meaning
 static constexpr const char *DUCKDB_VIEW_COMMENT = " /* DuckDB */";
+//! The CREATE VIEW statement for a view definition (written in DuckDB's SQL dialect), it ends with DUCKDB_VIEW_COMMENT
+string GetCreateViewSQL(CreateViewInfo &info);
 
 class SQLiteSchemaEntry : public SchemaCatalogEntry {
 public:

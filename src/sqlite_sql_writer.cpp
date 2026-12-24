@@ -5399,7 +5399,7 @@ void SQLiteSQLWriter::WriteCreateView(CreateViewInfo &info, SQLiteWriterResult &
 		native_info->on_conflict = info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT
 		                               ? OnCreateConflict::IGNORE_ON_CONFLICT
 		                               : OnCreateConflict::ERROR_ON_CONFLICT;
-		result.sql = GetCreateViewSQL(*native_info) + DUCKDB_VIEW_COMMENT;
+		result.sql = GetCreateViewSQL(*native_info);
 		return;
 	}
 	result.sql = "CREATE VIEW ";

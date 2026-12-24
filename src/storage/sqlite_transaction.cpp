@@ -523,7 +523,8 @@ static bool IsWrittenByDuckDB(const string &sql, CreateViewInfo &info, const SQL
 		return false;
 	}
 	auto printed = GetCreateViewSQL(info);
-	auto parentheses = GetParentheses(sql);
+	// earlier versions print no comment
+	auto parentheses = GetParentheses(sql + DUCKDB_VIEW_COMMENT);
 	return parentheses == GetParentheses(printed) || parentheses == GetParentheses(printed, true);
 }
 
