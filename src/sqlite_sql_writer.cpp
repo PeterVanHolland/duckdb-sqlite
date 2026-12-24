@@ -239,15 +239,11 @@ static void SQLiteWalkBaseTables(TableRef &ref, const identifier_set_t &cte_scop
 
 static void SQLiteWalkBaseTables(QueryNode &node, const identifier_set_t &outer_scope,
                                  const SQLiteBaseTableCallback &callback) {
-	// a CTE sees the CTEs that are defined before it (and itself, if it is recursive) - the query sees all of them
+	// a CTE sees the CTEs that are defined before it, the query sees all of them
 	auto cte_scope = outer_scope;
 	for (auto &cte : node.cte_map.map) {
 		if (cte.second->query_node) {
-			auto definition_scope = cte_scope;
-			if (cte.second->query_node->type == QueryNodeType::RECURSIVE_CTE_NODE) {
-				definition_scope.insert(cte.first);
-			}
-			SQLiteWalkBaseTables(*cte.second->query_node, definition_scope, callback);
+			SQLiteWalkBaseTables(*cte.second->query_node, cte_scope, callback);
 		}
 		cte_scope.insert(cte.first);
 	}
@@ -284,6 +280,8 @@ static void SQLiteWalkBaseTables(QueryNode &node, const identifier_set_t &outer_
 	case QueryNodeType::RECURSIVE_CTE_NODE: {
 		auto &recursive = node.Cast<RecursiveCTENode>();
 		SQLiteWalkBaseTables(*recursive.left, cte_scope, callback);
+		// only the recursive term sees the CTE
+		cte_scope.insert(recursive.ctename);
 		SQLiteWalkBaseTables(*recursive.right, cte_scope, callback);
 		break;
 	}
@@ -453,7 +451,7 @@ static bool SQLiteSupportsQuery(T &capabilities, QueryNode &node) {
 
 string SQLiteSQLWriter::WriteViewRef(const BaseTableRef &ref, ViewCatalogEntry &view) {
 	// the view is replaced with its query, which DuckDB binds the same way
-	auto query = unique_ptr_cast<SQLStatement, SelectStatement>(view.GetQuery().Copy());
+	auto query = unique_ptr_cast<SQLStatement, SelectStatement>(view.query->Copy());
 	if (!SQLiteSupportsQuery(catalog, *query->node) ||
 	    (create_table_as && !catalog.SupportsStatementQuery(*query->node))) {
 		throw SQLitePushdownNotSupported("the query of view " + view.name.GetIdentifierName() +
@@ -547,7 +545,7 @@ string SQLiteSQLWriter::WriteComparedViewRef(const BaseTableRef &ref, ViewCatalo
 		for (auto &column : names) {
 			columns += (columns.empty() ? "" : ", ") + WriteIdentifier(column);
 		}
-		auto query = view.GetQuery().Copy();
+		auto query = view.query->Copy();
 		auto sql = WriteComparedQuery(context, catalog, *query->Cast<SelectStatement>().node, *compared_view);
 		compared_view->nested_views[name] = "(" + columns + ") AS NOT MATERIALIZED (" + sql + ")";
 	}

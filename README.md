@@ -179,6 +179,7 @@ DROP TABLE sqlite_db.tbl;
 ```sql
 CREATE VIEW sqlite_db.v1 AS SELECT 42;
 ```
+A view reads the tables and views of its own SQLite database, even when DuckDB has tables with the same names. A view that DuckDB created can also read files and DuckDB's own views, for example `duckdb_tables`.
 
 ###### Transactions
 ```sql
