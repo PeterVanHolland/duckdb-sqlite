@@ -1,0 +1,83 @@
+# name: test/sql/storage/attach_view_ilike.test
+# description: A view or an index with ILIKE ignores case for DuckDB and for SQLite
+# group: [storage]
+
+require sqlite_scanner
+
+foreach pushdown false true
+
+statement ok
+SET sqlite_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH '{TEST_DIR}/attach_view_ilike_{pushdown}.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.t (i INTEGER, v VARCHAR, p VARCHAR)
+
+statement ok
+INSERT INTO s.t VALUES (1, 'Q', 'q'), (2, 'r', 'q'), (3, 'q', 'Q'), (4, 'É', 'é'), (5, NULL, 'q')
+
+statement ok
+CREATE VIEW s.ilike_filter AS SELECT i FROM s.t WHERE v ILIKE 'Q'
+
+statement ok
+CREATE VIEW s.not_ilike_filter AS SELECT i FROM s.t WHERE v NOT ILIKE 'Q'
+
+statement ok
+CREATE VIEW s.ilike_and_like AS SELECT i, v ILIKE p, v LIKE p FROM s.t
+
+query I
+SELECT i FROM s.ilike_filter ORDER BY i
+----
+1
+3
+
+query I
+SELECT i FROM s.not_ilike_filter ORDER BY i
+----
+2
+4
+
+query III
+SELECT * FROM s.ilike_and_like ORDER BY i
+----
+1	true	false
+2	false	false
+3	true	false
+4	true	false
+5	NULL	NULL
+
+query I
+SELECT i FROM sqlite_query('s', 'SELECT i FROM ilike_filter') ORDER BY i
+----
+1
+3
+
+query I
+SELECT i FROM sqlite_query('s', 'SELECT i FROM not_ilike_filter') ORDER BY i
+----
+2
+4
+
+query III
+SELECT * FROM sqlite_query('s', 'SELECT * FROM ilike_and_like') ORDER BY i
+----
+1	1	1
+2	0	0
+3	1	1
+4	0	0
+5	NULL	NULL
+
+statement ok
+CREATE INDEX t_index ON s.main.t((v ILIKE 'Q'))
+
+query I
+SELECT contains(sql, 'lower(v) LIKE lower(''Q'')') FROM sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name = ''t_index''')
+----
+true
+
+statement ok
+DETACH s
+
+endloop
