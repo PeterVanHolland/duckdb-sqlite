@@ -1,0 +1,85 @@
+# name: test/sql/remote_pushdown/remote_pushdown_create_view_method_call.test
+# description: CREATE VIEW fails for a function called as a method of a value, with the remote pushdown as without it
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/rp_view_method_call_l.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/rp_view_method_call_s.db' AS s (TYPE SQLITE)
+
+foreach db l s
+
+statement ok
+CREATE TABLE {db}.t (k INTEGER, v VARCHAR, chars VARCHAR)
+
+statement ok
+INSERT INTO {db}.t VALUES (1, 'xyx', 'x'), (2, ' a ', 'b')
+
+# DuckDB takes the value in front of the function as its first argument
+query IT
+SELECT k, '[' || v.trim(chars) || ']' FROM {db}.t ORDER BY k
+----
+1	[y]
+2	[ a ]
+
+# SQLite has no such call, the text of the query is not valid there
+statement error
+CREATE VIEW {db}.w_trim AS SELECT k, v.trim(chars) AS x FROM {db}.t
+----
+syntax error
+
+statement error
+CREATE VIEW {db}.w_where AS SELECT k FROM {db}.t WHERE v.ltrim(chars) = 'yx'
+----
+syntax error
+
+statement error
+CREATE VIEW {db}.w_table AS SELECT k, t.v.rtrim(t.chars) AS x FROM {db}.t
+----
+syntax error
+
+statement error
+CREATE VIEW {db}.w_window AS SELECT k, count(*) OVER (PARTITION BY v.trim(chars)) AS x FROM {db}.t
+----
+syntax error
+
+statement error
+CREATE VIEW {db}.w_aggregate AS SELECT v.string_agg(',' ORDER BY k) AS x FROM {db}.t
+----
+syntax error
+
+statement error
+CREATE VIEW {db}.w_subquery AS SELECT k FROM {db}.t WHERE chars IN (SELECT v.trim(chars) FROM {db}.t)
+----
+syntax error
+
+query I
+SELECT count(*) FROM sqlite_query('{db}', 'SELECT name FROM sqlite_master WHERE type = ''view''')
+----
+0
+
+# the parser makes a value in parentheses the first argument, such a query is translated
+statement ok
+CREATE VIEW {db}.w_parentheses AS SELECT k, '[' || (v).trim(chars) || ']' AS x FROM {db}.t
+
+query IT
+SELECT k, x FROM {db}.w_parentheses ORDER BY k
+----
+1	[y]
+2	[ a ]
+
+endloop
+
+query I
+SELECT sql LIKE 'CREATE VIEW "w_parentheses" AS SELECT "k"%' FROM
+sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name = ''w_parentheses''')
+----
+true

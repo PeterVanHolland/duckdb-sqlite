@@ -410,8 +410,36 @@ static bool SQLiteSupportsExpression(SQLiteCatalog &catalog, ParsedExpression &e
 	return result;
 }
 
-static bool SQLiteSupportsQuery(SQLiteCatalog &catalog, QueryNode &node) {
+//! Whether a query node, the queries of its CTEs and the members of its set operation or recursive CTE are supported
+static bool SQLiteSupportsQueryNodes(SQLiteCatalog &catalog, QueryNode &node) {
 	if (!catalog.SupportsPushdown(node)) {
+		return false;
+	}
+	for (auto &cte : node.cte_map.map) {
+		if (cte.second->query_node && !SQLiteSupportsQueryNodes(catalog, *cte.second->query_node)) {
+			return false;
+		}
+	}
+	switch (node.type) {
+	case QueryNodeType::SET_OPERATION_NODE:
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			if (!SQLiteSupportsQueryNodes(catalog, *child)) {
+				return false;
+			}
+		}
+		return true;
+	case QueryNodeType::RECURSIVE_CTE_NODE: {
+		auto &recursive = node.Cast<RecursiveCTENode>();
+		return SQLiteSupportsQueryNodes(catalog, *recursive.left) &&
+		       SQLiteSupportsQueryNodes(catalog, *recursive.right);
+	}
+	default:
+		return true;
+	}
+}
+
+static bool SQLiteSupportsQuery(SQLiteCatalog &catalog, QueryNode &node) {
+	if (!SQLiteSupportsQueryNodes(catalog, node)) {
 		return false;
 	}
 	bool result = true;
@@ -422,17 +450,9 @@ static bool SQLiteSupportsQuery(SQLiteCatalog &catalog, QueryNode &node) {
 	    [&](TableRef &ref) {
 		    result = result && catalog.SupportsPushdown(ref);
 		    if (result && ref.type == TableReferenceType::SUBQUERY) {
-			    result = catalog.SupportsPushdown(*ref.Cast<SubqueryRef>().subquery->node);
+			    result = SQLiteSupportsQueryNodes(catalog, *ref.Cast<SubqueryRef>().subquery->node);
 		    }
 	    });
-	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-		for (auto &child : node.Cast<SetOperationNode>().children) {
-			result = result && catalog.SupportsPushdown(*child);
-		}
-	}
-	for (auto &cte : node.cte_map.map) {
-		result = result && (!cte.second->query_node || catalog.SupportsPushdown(*cte.second->query_node));
-	}
 	return result;
 }
 
@@ -5062,6 +5082,9 @@ void SQLiteSQLWriter::WriteCreateView(CreateViewInfo &info, SQLiteWriterResult &
 		view_types = binder->Bind(*probe).types;
 	}
 	try {
+		if (!SQLiteSupportsQuery(catalog, *info.query->node)) {
+			throw SQLitePushdownNotSupported("the query of the view cannot be pushed down");
+		}
 		// the view is read back by DuckDB - it must bind its SQL to the same result types
 		CollectColumnReferences(*info.query->node);
 		query_sql = WriteQueryNode(*info.query->node);
