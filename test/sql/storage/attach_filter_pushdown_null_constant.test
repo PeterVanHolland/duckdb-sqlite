@@ -1,0 +1,93 @@
+# name: test/sql/storage/attach_filter_pushdown_null_constant.test
+# description: A filter that the scan sends to SQLite writes a NULL constant without a type of DuckDB
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_filter_pushdown_null_constant.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.t(k BIGINT, v VARCHAR, b BOOLEAN, bl BLOB)
+
+statement ok
+INSERT INTO s.t VALUES (1, 'a', true, '\x01'), (2, 'b', false, '\x02'), (NULL, NULL, NULL, NULL)
+
+foreach pushdown true false
+
+statement ok
+SET sqlite_enable_filter_pushdown={pushdown}
+
+query I
+SELECT k FROM s.t WHERE k IN (2, NULL)
+----
+2
+
+query I
+SELECT v FROM s.t WHERE v IN ('b', NULL)
+----
+b
+
+query I
+SELECT k FROM s.t WHERE b IN (false, NULL)
+----
+2
+
+query I
+SELECT k FROM s.t WHERE bl IN ('\x02'::BLOB, NULL)
+----
+2
+
+query I
+SELECT k FROM s.t WHERE k IN (NULL, 1, 2) ORDER BY k
+----
+1
+2
+
+query I
+SELECT k FROM s.t WHERE k IN (2, NULL) AND v IN ('b', NULL)
+----
+2
+
+# NOT IN with a NULL returns no row
+query I
+SELECT k FROM s.t WHERE k NOT IN (2, NULL)
+----
+
+statement ok
+PREPARE in_null AS SELECT k FROM s.t WHERE k IN (?, ?)
+
+query I
+EXECUTE in_null(2, NULL)
+----
+2
+
+statement ok
+DEALLOCATE in_null
+
+endloop
+
+statement ok
+SET sqlite_enable_filter_pushdown=true
+
+# the list is a filter of the scan
+query II
+EXPLAIN SELECT k FROM s.t WHERE k IN (2, NULL)
+----
+physical_plan	<REGEX>:.*Sqlite Scan.*Filters:.*
+
+query II
+EXPLAIN SELECT v FROM s.t WHERE v IN ('b', NULL)
+----
+physical_plan	<REGEX>:.*Sqlite Scan.*Filters:.*
+
+query I
+DELETE FROM s.t WHERE k IN (1, NULL)
+----
+1
+
+query I
+SELECT k FROM s.t ORDER BY k
+----
+2
+NULL
