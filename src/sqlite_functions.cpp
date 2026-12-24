@@ -165,6 +165,15 @@ static string SQLiteTextArgument(sqlite3_value *value) {
 	return string(data ? const_char_ptr_cast(data) : "", NumericCast<idx_t>(sqlite3_value_bytes(value)));
 }
 
+//! SQLite does not check that a text is valid UTF-8 - the functions that read the characters of a text need it
+static void SQLiteVerifyUnicode(const string &text) {
+	if (!Utf8Proc::IsValid(text.c_str(), text.size())) {
+		string_t bytes(text.c_str(), NumericCast<uint32_t>(MinValue<idx_t>(text.size(), 64)));
+		throw InvalidInputException("Invalid unicode: the text \"%s\"%s is not valid UTF-8", Blob::ToString(bytes),
+		                            text.size() > 64 ? "..." : "");
+	}
+}
+
 //! Keeps auxiliary data with an argument - SQLite keeps it for the next calls of the statement if the argument is
 //! constant
 template <class T>
@@ -339,6 +348,7 @@ static void SQLiteCaseConvertFunction(sqlite3_context *context, int argc, sqlite
 	}
 	SQLiteRunFunction(context, [&]() {
 		auto input = SQLiteTextArgument(argv[0]);
+		SQLiteVerifyUnicode(input);
 		string result;
 		result.reserve(input.size());
 		for (idx_t i = 0; i < input.size();) {
@@ -434,6 +444,7 @@ static bool SQLiteLikeMatches(const char *sdata, idx_t slen, const char *pdata, 
 }
 
 static string SQLiteLowerCase(const string &input) {
+	SQLiteVerifyUnicode(input);
 	auto length = LowerLength(input.c_str(), input.size());
 	string result(length, '\0');
 	LowerCase(input.c_str(), input.size(), &result[0]);
@@ -477,9 +488,11 @@ static void SQLiteGlobFunction(sqlite3_context *context, int argc, sqlite3_value
 		sqlite3_result_null(context);
 		return;
 	}
-	auto str = SQLiteTextArgument(argv[0]);
-	auto pattern = SQLiteTextArgument(argv[1]);
-	sqlite3_result_int64(context, Glob(str.c_str(), str.size(), pattern.c_str(), pattern.size()) ? 1 : 0);
+	SQLiteRunFunction(context, [&]() {
+		auto str = SQLiteTextArgument(argv[0]);
+		auto pattern = SQLiteTextArgument(argv[1]);
+		sqlite3_result_int64(context, Glob(str.c_str(), str.size(), pattern.c_str(), pattern.size()) ? 1 : 0);
+	});
 }
 
 //===--------------------------------------------------------------------===//
@@ -1378,6 +1391,8 @@ static void SQLitePadFunction(sqlite3_context *context, int argc, sqlite3_value 
 		auto str = SQLiteTextArgument(argv[0]);
 		auto len = NumericCast<idx_t>(MaxValue<int64_t>(0, NumericCast<int32_t>(sqlite3_value_int64(argv[1]))));
 		auto pad = SQLiteTextArgument(argv[2]);
+		SQLiteVerifyUnicode(str);
+		SQLiteVerifyUnicode(pad);
 		// how much of the string fits into the result
 		idx_t str_bytes = 0;
 		idx_t str_chars = 0;
@@ -1413,6 +1428,7 @@ static void SQLiteReverseFunction(sqlite3_context *context, int argc, sqlite3_va
 	}
 	SQLiteRunFunction(context, [&]() {
 		auto str = SQLiteTextArgument(argv[0]);
+		SQLiteVerifyUnicode(str);
 		string result(str.size(), '\0');
 		for (auto cluster : Utf8Proc::GraphemeClusters(str.c_str(), str.size())) {
 			memcpy(&result[0] + str.size() - cluster.end, str.c_str() + cluster.start, cluster.end - cluster.start);
