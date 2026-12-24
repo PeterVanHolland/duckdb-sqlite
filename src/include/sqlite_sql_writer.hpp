@@ -106,6 +106,10 @@ public:
 	//! that the query can be bound by DuckDB itself - except for references to the CTEs that are visible where they are
 	//! (cte_names are the CTEs that are visible to the query)
 	static void QualifyTables(QueryNode &node, const Identifier &catalog_name, const identifier_set_t &cte_names);
+	//! Calls the callback for every table and view that the query reads, but not for its CTEs
+	static void EnumerateTables(QueryNode &node, const std::function<void(BaseTableRef &table)> &callback);
+	//! Whether the query returns at most one row
+	static bool ReturnsSingleRow(const QueryNode &node);
 
 private:
 	//! Collect the columns that are referenced by the query - columns that are not referenced are not converted

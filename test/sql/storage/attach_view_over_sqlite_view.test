@@ -27,7 +27,7 @@ statement ok
 CALL sqlite_query('s', 'CREATE VIEW ranked AS SELECT t, t, g AS t_1 FROM sums ORDER BY t DESC')
 
 statement ok
-CALL sqlite_query('s', 'CREATE VIEW names AS SELECT t_1 FROM ranked')
+CALL sqlite_query('s', 'create view names as select t_1 from ranked')
 
 statement ok
 CALL sqlite_query('s', 'CREATE VIEW below AS SELECT x.g AS a, y.g AS b FROM sums x JOIN sums y ON x.t < y.t WHERE EXISTS (SELECT 1 FROM top WHERE m >= x.t)')
@@ -38,7 +38,7 @@ SELECT m FROM s.top
 10.0
 
 query TTT
-SELECT t, "t:1", t_1 FROM s.ranked
+SELECT t, t_1, t_1_1 FROM s.ranked
 ----
 10.0	10.0	q
 9.0	9.0	p
@@ -107,6 +107,7 @@ query T
 SELECT view_name FROM duckdb_views() WHERE database_name = 's' AND contains(sql, 'sqlite_query(') ORDER BY view_name
 ----
 below
+counts
 days
 names
 ranked

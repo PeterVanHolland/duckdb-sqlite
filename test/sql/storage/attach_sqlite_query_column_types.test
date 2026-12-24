@@ -79,3 +79,12 @@ query I
 FROM sqlite_query(s, 'SELECT count(*) FROM t2', column_types := ['BIGINT'], preliminary_queries := ['CREATE TABLE t2 AS SELECT * FROM t'])
 ----
 2
+
+# a BLOB column has the bytes of a text in UTF-8
+statement ok
+ATTACH 'data/db/utf16.db' AS u (TYPE SQLITE, READ_ONLY)
+
+query I
+FROM sqlite_query('u', 'SELECT v FROM t WHERE v = ''c''', column_types := ['BLOB'])
+----
+c

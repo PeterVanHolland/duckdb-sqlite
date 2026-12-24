@@ -329,19 +329,19 @@ static void SqliteReadTypedValue(sqlite3_stmt *stmt, int col, int sqlite_column_
 		}
 		break;
 	case LogicalTypeId::VARCHAR:
-		if (sqlite_column_type == SQLITE_TEXT) {
+		if (sqlite_column_type != SQLITE_BLOB) {
 			FlatVector::GetDataMutable<string_t>(out_vec)[out_idx] = StringVector::AddString(
 			    out_vec, const_char_ptr_cast(sqlite3_column_text(stmt, col)), sqlite3_column_bytes(stmt, col));
 			return;
 		}
 		break;
-	case LogicalTypeId::BLOB:
-		if (sqlite_column_type == SQLITE_BLOB) {
-			FlatVector::GetDataMutable<string_t>(out_vec)[out_idx] = StringVector::AddStringOrBlob(
-			    out_vec, const_char_ptr_cast(sqlite3_column_blob(stmt, col)), sqlite3_column_bytes(stmt, col));
-			return;
-		}
-		break;
+	case LogicalTypeId::BLOB: {
+		// the size is read first because it converts UTF-16 text
+		auto size = sqlite3_column_bytes(stmt, col);
+		FlatVector::GetDataMutable<string_t>(out_vec)[out_idx] =
+		    StringVector::AddStringOrBlob(out_vec, const_char_ptr_cast(sqlite3_column_blob(stmt, col)), size);
+		return;
+	}
 	default:
 		break;
 	}
@@ -449,6 +449,11 @@ static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChu
 				auto raw = stmt.stmt;
 				auto col = int(col_idx);
 				if (bind_data.typed_result) {
+					if (bind_data.check_integers && out_vec.GetType().IsIntegral() &&
+					    sqlite_column_type == SQLITE_FLOAT &&
+					    std::trunc(sqlite3_column_double(raw, col)) != sqlite3_column_double(raw, col)) {
+						stmt.CheckTypeMatches(bind_data, sqlite_column_type, SQLITE_INTEGER, col_idx);
+					}
 					SqliteReadTypedValue(raw, col, sqlite_column_type, out_vec, out_idx);
 					continue;
 				}
