@@ -4,6 +4,10 @@
 
 require sqlite_scanner
 
+require json
+
+require icu
+
 statement ok
 ATTACH '{TEST_DIR}/attach_view_with_other_meaning.db' AS s (TYPE SQLITE)
 
@@ -620,6 +624,27 @@ SELECT sql LIKE '% FROM t WHERE (g NOT LIKE ''\%P\%'') ORDER BY a LIMIT 2 /* Duc
 FROM sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name = ''duckdb''')
 ----
 true
+
+# a view that DuckDB copies has the meaning of DuckDB
+statement ok
+ATTACH ':memory:' AS d
+
+statement ok
+CREATE TABLE d.t AS FROM (VALUES (1, NULL), (2, 1)) v(id, a)
+
+statement ok
+CREATE VIEW d.first_id AS SELECT id FROM t ORDER BY a LIMIT 1
+
+statement ok
+ATTACH '{TEST_DIR}/copied_view_with_other_meaning.db' AS copied (TYPE SQLITE)
+
+statement ok
+COPY FROM DATABASE d TO copied
+
+query I
+FROM copied.first_id
+----
+2
 
 # earlier versions print the same parentheses but no comment
 statement ok

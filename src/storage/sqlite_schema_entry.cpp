@@ -171,6 +171,11 @@ string GetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 			sql += ", ";
 		}
 		UnqualifyColumnReferences(*info.parsed_expressions[i]);
+		if (info.parsed_expressions[i]->GetExpressionType() == ExpressionType::COLUMN_REF) {
+			auto &column_name = info.parsed_expressions[i]->Cast<ColumnRefExpression>().GetColumnName();
+			sql += SQLiteUtils::WriteOptionallyQuoted(column_name.GetIdentifierName());
+			continue;
+		}
 		RewriteDuckDBOperatorsForSQLite(*info.parsed_expressions[i]);
 		sql += info.parsed_expressions[i]->ToString();
 	}
@@ -209,6 +214,7 @@ string GetCreateViewSQL(CreateViewInfo &info) {
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    *sqlite_query->node, [](unique_ptr<ParsedExpression> &child) { RewriteDuckDBOperatorsForSQLite(*child); });
 	sql += sqlite_query->ToString();
+	sql += DUCKDB_VIEW_COMMENT;
 	return sql;
 }
 
@@ -222,7 +228,7 @@ optional_ptr<CatalogEntry> SQLiteSchemaEntry::CreateView(CatalogTransaction tran
 		TryDropEntry(transaction.GetContext(), CatalogType::VIEW_ENTRY, info.GetViewName().GetIdentifierName());
 	}
 	auto &sqlite_transaction = GetSQLiteTransaction(transaction);
-	sqlite_transaction.GetDB(transaction.GetContext()).Execute(GetCreateViewSQL(info) + DUCKDB_VIEW_COMMENT);
+	sqlite_transaction.GetDB(transaction.GetContext()).Execute(GetCreateViewSQL(info));
 	sqlite_transaction.ClearTableEntry(info.GetViewName().GetIdentifierName());
 	return GetEntry(transaction, CatalogType::VIEW_ENTRY, info.GetViewName());
 }
