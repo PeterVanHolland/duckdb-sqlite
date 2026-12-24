@@ -7,6 +7,10 @@
 #include "duckdb/parser/parsed_data/create_index_info.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/constraints/list.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
@@ -131,15 +135,117 @@ optional_ptr<CatalogEntry> SQLiteSchemaEntry::CreateFunction(CatalogTransaction 
 	throw BinderException("SQLite databases do not support creating functions");
 }
 
-void RewriteDuckDBOperatorsForSQLite(ParsedExpression &expr) {
-	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
-		auto &func = expr.Cast<FunctionExpression>();
+//! A set operation as SQLite reads it, DuckDB prints its queries in parentheses
+class SQLiteSetOperationNode : public SetOperationNode {
+public:
+	explicit SQLiteSetOperationNode(SetOperationNode &node) {
+		setop_type = node.setop_type;
+		setop_all = node.setop_all;
+		children = std::move(node.children);
+		modifiers = std::move(node.modifiers);
+		cte_map = std::move(node.cte_map);
+	}
+
+	string ToString() const override {
+		string name = setop_type == SetOperationType::UNION ? (setop_all ? "UNION ALL" : "UNION")
+		                                                    : EnumUtil::ToString(setop_type);
+		auto result = cte_map.ToString();
+		for (idx_t i = 0; i < children.size(); i++) {
+			result += (i > 0 ? " " + name + " " : "") +
+			          SQLiteUtils::WriteCompoundSelectMember(*children[i], children[i]->ToString());
+		}
+		return ResultModifiersToString(result);
+	}
+};
+
+//! As SQLiteSetOperationNode for the query of a recursive CTE, takes over what is printed
+class SQLiteRecursiveCTENode : public RecursiveCTENode {
+public:
+	explicit SQLiteRecursiveCTENode(RecursiveCTENode &node) {
+		union_all = node.union_all;
+		left = std::move(node.left);
+		right = std::move(node.right);
+		cte_map = std::move(node.cte_map);
+	}
+
+	string ToString() const override {
+		return cte_map.ToString() + SQLiteUtils::WriteCompoundSelectMember(*left, left->ToString()) +
+		       (union_all ? " UNION ALL " : " UNION ") + right->ToString();
+	}
+};
+
+//! SQLite has UNION, EXCEPT and INTERSECT, and takes no parentheses around their queries
+static void ConvertSetOperation(unique_ptr<QueryNode> &node) {
+	if (node->type == QueryNodeType::SET_OPERATION_NODE) {
+		auto &setop = node->Cast<SetOperationNode>();
+		bool is_union = setop.setop_type == SetOperationType::UNION;
+		bool is_distinct =
+		    setop.setop_type == SetOperationType::EXCEPT || setop.setop_type == SetOperationType::INTERSECT;
+		if (is_union || (is_distinct && !setop.setop_all)) {
+			node = make_uniq<SQLiteSetOperationNode>(setop);
+		}
+	} else if (node->type == QueryNodeType::RECURSIVE_CTE_NODE) {
+		auto &recursive = node->Cast<RecursiveCTENode>();
+		// SQLite takes the reference to the CTE only in a query that is not nested
+		if (SQLiteUtils::IsCompoundSelectMember(*recursive.right)) {
+			node = make_uniq<SQLiteRecursiveCTENode>(recursive);
+		}
+	}
+}
+
+static void RewriteQueryForSQLite(unique_ptr<QueryNode> &node);
+
+void RewriteDuckDBOperatorsForSQLite(unique_ptr<ParsedExpression> &expr) {
+	ParsedExpressionIterator::EnumerateChildren(*expr, RewriteDuckDBOperatorsForSQLite);
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr->Cast<FunctionExpression>();
 		auto *sqlite_op = SQLiteUtils::ToSQLiteOperator(func.FunctionName().GetIdentifierName());
 		if (sqlite_op) {
 			func.SetFunctionName(sqlite_op);
 		}
+	} else if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &subquery = expr->Cast<SubqueryExpression>();
+		RewriteQueryForSQLite(subquery.SubqueryMutable()->node);
+		if (subquery.GetSubqueryType() == SubqueryType::ANY &&
+		    subquery.GetComparisonType() == ExpressionType::COMPARE_EQUAL) {
+			// SQLite has IN for = ANY
+			vector<unique_ptr<ParsedExpression>> operands;
+			operands.push_back(std::move(subquery.GetChildMutable()));
+			subquery.GetSubqueryTypeMutable() = SubqueryType::SCALAR;
+			operands.push_back(std::move(expr));
+			auto in =
+			    make_uniq<FunctionExpression>(Identifier("IN"), std::move(operands), nullptr, nullptr, false, true);
+			// the name of a function is lowered when it is created
+			in->SetFunctionName("IN");
+			in->SetAlias(subquery.GetAlias());
+			expr = std::move(in);
+		}
 	}
-	ParsedExpressionIterator::EnumerateChildren(expr, RewriteDuckDBOperatorsForSQLite);
+}
+
+static void RewriteQueryForSQLite(unique_ptr<QueryNode> &node) {
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    *node, RewriteDuckDBOperatorsForSQLite,
+	    [](TableRef &ref) {
+		    if (ref.type == TableReferenceType::SUBQUERY) {
+			    ConvertSetOperation(ref.Cast<SubqueryRef>().subquery->node);
+		    }
+	    },
+	    [](QueryNode &child) {
+		    for (auto &cte : child.cte_map.map) {
+			    if (cte.second->query_node) {
+				    ConvertSetOperation(cte.second->query_node);
+			    }
+		    }
+		    if (child.type == QueryNodeType::SET_OPERATION_NODE) {
+			    for (auto &member : child.Cast<SetOperationNode>().children) {
+				    ConvertSetOperation(member);
+			    }
+		    } else if (child.type == QueryNodeType::RECURSIVE_CTE_NODE) {
+			    ConvertSetOperation(child.Cast<RecursiveCTENode>().left);
+		    }
+	    });
+	ConvertSetOperation(node);
 }
 
 void UnqualifyColumnReferences(ParsedExpression &expr) {
@@ -176,7 +282,7 @@ string GetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 			sql += SQLiteUtils::WriteOptionallyQuoted(column_name.GetIdentifierName());
 			continue;
 		}
-		RewriteDuckDBOperatorsForSQLite(*info.parsed_expressions[i]);
+		RewriteDuckDBOperatorsForSQLite(info.parsed_expressions[i]);
 		sql += info.parsed_expressions[i]->ToString();
 	}
 	sql += ")";
@@ -211,8 +317,7 @@ string GetCreateViewSQL(CreateViewInfo &info) {
 	}
 	sql += "AS ";
 	auto sqlite_query = unique_ptr_cast<SQLStatement, SelectStatement>(info.query->Copy());
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    *sqlite_query->node, [](unique_ptr<ParsedExpression> &child) { RewriteDuckDBOperatorsForSQLite(*child); });
+	RewriteQueryForSQLite(sqlite_query->node);
 	sql += sqlite_query->ToString();
 	return sql;
 }
