@@ -47,6 +47,8 @@ SELECT opens FROM opening_hours;
 -- 09:30:00.5
 ```
 
+DuckDB reads a view with the SQL that the file stores. When DuckDB cannot bind that SQL, for example because it calls a function that only SQLite has, SQLite evaluates the view and all its columns are `VARCHAR`.
+
 ## Opening SQLite Databases Directly
 
 SQLite databases can also be opened directly and can be used transparently instead of a DuckDB database file. In any client, when connecting, a path to a SQLite database file can be provided and the SQLite database will be opened instead.
