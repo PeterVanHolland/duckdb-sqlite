@@ -1,0 +1,420 @@
+# name: test/sql/remote_pushdown/remote_pushdown_column_alias_list.test
+# description: A pushed down statement converts the columns of a table with a column alias list like the table scan
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_column_alias_list_l.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_column_alias_list_s.db' AS s (TYPE SQLITE)
+
+foreach db l s
+
+# row 20 holds its date and its timestamp as a number, n holds integers that are one DOUBLE, s has a collation, j has
+# no text affinity
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE dates(i INTEGER, d DATE, ts TIMESTAMP, n NUMERIC, s VARCHAR COLLATE NOCASE, b BLOB, j STRING)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO dates VALUES (10, ''2020-01-01'', ''2020-01-01 00:00:00'', 9007199254740992, ''abc'', x''61'', ''!''), (20, 20200102, 86400, 9007199254740993, ''ABC'', ''txt'', ''q''), (30, ''2021-06-15'', ''2021-06-15 10:00:00'', 7.5, ''b'', x''62'', ''y'')')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE e(k INTEGER, d DATE)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO e VALUES (7, ''1970-08-22''), (8, ''2020-01-01'')')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE first(d DATE, i INTEGER)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO first VALUES (''2020-01-01'', 10), (20200102, 20)')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE gen(g INTEGER GENERATED ALWAYS AS (i + 1) VIRTUAL, i INTEGER, d DATE)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO gen (i, d) VALUES (10, ''2020-01-01''), (20, 20200102)')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE dup(i INTEGER, d DATE, z DATE)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO dup VALUES (20, ''2020-01-01'', 20200102)')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE renamed(d DATE, z DATE)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO renamed VALUES (20200102, ''2020-01-01'')')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE flags("true" INTEGER)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO flags VALUES (1)')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE times(i INTEGER, tm TIME)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO times VALUES (10, ''10:00:00''), (20, ''11:00:00'')')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE del(i INTEGER PRIMARY KEY, w INTEGER)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO del VALUES (10, 0), (20, 0), (30, 0)')
+
+# a date that is stored as a number is compared as the date that the scan reads
+query I
+SELECT x.ii + 1 FROM {db}.dates AS x(ii, dd) WHERE x.dd = DATE '1970-08-22'
+----
+21
+
+query I
+SELECT ii FROM {db}.dates AS x(ii, dd) WHERE dd = DATE '1970-08-22'
+----
+20
+
+query I
+SELECT X.II FROM {db}.dates AS x(Ii, Dd) WHERE X.DD = DATE '1970-08-22'
+----
+20
+
+query II
+SELECT x.ii, year(x.dd) FROM {db}.dates AS x(ii, dd) ORDER BY 1
+----
+10	2020
+20	1970
+30	2021
+
+query I
+SELECT count(*) FILTER (WHERE x.dd = DATE '1970-08-22') FROM {db}.dates AS x(ii, dd)
+----
+1
+
+# the first column of a table, a table with a generated column
+query I
+SELECT x.ii FROM {db}.first AS x(dd, ii) WHERE x.dd = DATE '1970-08-22'
+----
+20
+
+query I
+SELECT x.ii FROM {db}.gen AS x(ii, dd) WHERE x.dd = DATE '1970-08-22'
+----
+20
+
+# a timestamp
+query I
+SELECT x.ii FROM {db}.dates AS x(ii, dd, tt) WHERE x.tt = TIMESTAMP '1970-01-02 00:00:00'
+----
+20
+
+# integers in a NUMERIC column are compared as the DOUBLE values that the scan reads
+query I
+SELECT count(DISTINCT x.nn) FROM {db}.dates AS x(ii, dd, tt, nn)
+----
+2
+
+query I
+SELECT count(*) FROM {db}.dates AS x(ii, dd, tt, nn) WHERE x.nn = 9007199254740993
+----
+2
+
+# a text column with a collation is compared byte by byte
+query I
+SELECT count(*) FROM {db}.dates AS x(ii, dd, tt, nn, ss) WHERE x.ss = 'abc'
+----
+1
+
+query I
+SELECT x.ss FROM {db}.dates AS x(ii, dd, tt, nn, ss) ORDER BY x.ss
+----
+ABC
+abc
+b
+
+query I
+SELECT count(DISTINCT x.ss) FROM {db}.dates AS x(ii, dd, tt, nn, ss)
+----
+3
+
+# a text column without text affinity is compared as a text, a BLOB column as its bytes
+query I
+SELECT count(*) FROM {db}.dates AS x(ii, dd, tt, nn, ss, bb, jj) WHERE x.jj < '5'
+----
+1
+
+query I
+SELECT x.ii FROM {db}.dates AS x(ii, dd, tt, nn, ss, bb) WHERE x.bb = 'txt'::BLOB
+----
+20
+
+# an alias that is the name of another column
+query I
+SELECT count(*) FROM {db}.dates AS x(d, i) WHERE x.i = DATE '1970-08-22'
+----
+1
+
+query I
+SELECT x.d FROM {db}.dates AS x(d, i) WHERE x.d = 20
+----
+20
+
+# a list that is shorter than the table, the row id
+query I
+SELECT x.ii FROM {db}.dates AS x(ii) WHERE x.d = DATE '1970-08-22' AND x.s = 'ABC'
+----
+20
+
+query II
+SELECT x.rowid, x.ii FROM {db}.dates AS x(ii, dd) WHERE x.dd = DATE '1970-08-22'
+----
+2	20
+
+query I
+SELECT x.rowid FROM {db}.dates AS x(rowid, dd) WHERE x.dd = DATE '1970-08-22'
+----
+20
+
+# joins and subqueries
+query II
+SELECT x.ii, y.k FROM {db}.dates AS x(ii, dd) JOIN {db}.e AS y(k, dd) USING (dd) ORDER BY 1
+----
+10	8
+20	7
+
+query I
+SELECT x.ii FROM {db}.dates AS x(ii, dd) LEFT JOIN {db}.e AS y(k, d2) ON y.d2 = x.dd WHERE y.k IS NULL ORDER BY 1
+----
+30
+
+query II
+SELECT x.ii, y.i2 FROM {db}.dates AS x(ii, dd) JOIN {db}.dates AS y(i2, d2) ON x.ii = y.i2 WHERE y.d2 = DATE '1970-08-22'
+----
+20	20
+
+query I
+SELECT x.ii FROM {db}.dates AS x(ii, dd) WHERE x.dd IN (SELECT y.d2 FROM {db}.e AS y(k, d2)) ORDER BY 1
+----
+10
+20
+
+query I
+WITH c AS (SELECT x.ii, x.dd FROM {db}.dates AS x(ii, dd)) SELECT ii FROM c WHERE dd = DATE '1970-08-22'
+----
+20
+
+query I
+SELECT i FROM {db}.del WHERE i IN (SELECT x.ii FROM {db}.dates AS x(ii, dd) WHERE x.dd <> DATE '1970-08-22') ORDER BY 1
+----
+10
+30
+
+# a NATURAL JOIN and a star use the columns without naming them
+query I
+SELECT count(*) FROM {db}.dates AS x(ii, dd) NATURAL JOIN {db}.e AS y(k, dd)
+----
+2
+
+query II
+SELECT ii, dd FROM (SELECT * FROM {db}.dates AS x(ii, dd)) AS q WHERE q.dd = DATE '1970-08-22'
+----
+20	1970-08-22
+
+# the name of the column still counts: the columns of this join are named by no expression, only d of the other
+# branch is
+query II
+SELECT 1 AS arm, count(*) AS n FROM {db}.dates AS x(ii, dd) JOIN {db}.e AS y(k, dd) USING (dd) UNION ALL SELECT 2, count(d) FROM {db}.e ORDER BY 1
+----
+1	2
+2	2
+
+# a name that repeats: DuckDB names the second column a_1, the third a_1_1
+query I
+SELECT count(*) FROM {db}.dup AS x(a, a, a_1) WHERE x.a_1 = DATE '2020-01-01'
+----
+1
+
+query I
+SELECT count(*) FROM {db}.dup AS x(a, A, a_1) WHERE x.a_1 = DATE '1970-08-22'
+----
+0
+
+query I
+SELECT count(*) FROM {db}.dup AS x(d) WHERE x.d_1 = DATE '2020-01-01'
+----
+1
+
+# a name that SQLite changes: it names a result column true or false column1, DuckDB keeps the name
+query I
+SELECT count(*) FROM {db}.renamed AS x("true", column1) JOIN {db}.flags AS y ON y."true" = 1 WHERE x.column1 = DATE '2020-01-01'
+----
+1
+
+query I
+SELECT count(*) FROM {db}.renamed AS x("true", column1) JOIN {db}.flags AS y ON y."true" = 1 WHERE x.column1 = DATE '1970-08-22'
+----
+0
+
+query I
+SELECT count(*) FROM {db}.renamed AS x("FALSE", column1) WHERE x.column1 = DATE '2020-01-01'
+----
+1
+
+# a column of a type that the pushdown does not write: this runs in DuckDB with and without the pushdown
+query I
+SELECT count(x.mm) FROM {db}.times AS x(ii, mm)
+----
+2
+
+# the reader of the result converts a date that the statement only returns
+query II
+SELECT x.ii, x.dd FROM {db}.dates AS x(ii, dd) ORDER BY 1
+----
+10	2020-01-01
+20	1970-08-22
+30	2021-06-15
+
+# statements that write
+statement ok
+UPDATE {db}.del SET w = 1 WHERE i IN (SELECT x.ii FROM {db}.dates AS x(ii, dd) WHERE x.dd = DATE '1970-08-22')
+
+statement ok
+UPDATE {db}.del SET w = w + 2 FROM {db}.dates AS x(ii, dd) WHERE del.i = x.ii AND x.dd = DATE '1970-08-22'
+
+statement ok
+INSERT INTO {db}.del SELECT x.ii + 1, 5 FROM {db}.dates AS x(ii, dd) WHERE x.dd = DATE '1970-08-22'
+
+query II
+FROM sqlite_query({db}, 'SELECT i, w FROM del ORDER BY i')
+----
+10	0
+20	3
+21	5
+30	0
+
+statement ok
+DELETE FROM {db}.del WHERE i IN (SELECT x.ii FROM {db}.dates AS x(ii, dd) WHERE x.dd <> DATE '1970-08-22')
+
+query II
+FROM sqlite_query({db}, 'SELECT i, w FROM del ORDER BY i')
+----
+20	3
+21	5
+
+statement ok
+DELETE FROM {db}.del USING {db}.dates AS x(ii, dd) WHERE del.i = x.ii + 1 AND x.dd = DATE '1970-08-22'
+
+query II
+FROM sqlite_query({db}, 'SELECT i, w FROM del ORDER BY i')
+----
+20	3
+
+statement ok
+CREATE TABLE {db}.copy AS SELECT x.ii, x.dd FROM {db}.dates AS x(ii, dd) WHERE x.dd = DATE '1970-08-22'
+
+query II
+FROM sqlite_query({db}, 'SELECT ii, dd FROM copy')
+----
+20	1970-08-22
+
+endloop
+
+# the conversion is written for the column that the alias names, and only for the columns that the statement uses
+query II
+EXPLAIN SELECT x.ii FROM s.dates AS x(ii, dd) WHERE x.dd = DATE '1970-08-22'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_date\("d"\) AS "dd".*
+
+query II
+EXPLAIN SELECT x.ii FROM s.dates AS x(ii, dd) WHERE x.dd = DATE '1970-08-22'
+----
+physical_plan	<!REGEX>:(?s).*(duckdb_timestamp|CAST\("n"|COLLATE BINARY|CAST\("j").*
+
+query II
+EXPLAIN SELECT x.ii FROM s.dates AS x(ii, dd, tt, nn, ss) WHERE x.nn > 1.5 AND x.ss = 'abc' AND x.tt > TIMESTAMP '1970-01-01 00:00:00'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*"d" AS "dd", duckdb_timestamp\("ts"\) AS "tt", CAST\("n" AS REAL\) AS "nn", "s" COLLATE BINARY AS "ss", "b" AS "b", "j" AS "j".*
+
+query II
+EXPLAIN SELECT count(*) FROM s.dates AS x(ii, dd, tt, nn, ss, bb, jj) WHERE x.jj < '5'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*"b" AS "bb", CAST\("j" AS TEXT\) AS "jj".*
+
+query II
+EXPLAIN SELECT count(*) FROM s.dates AS x(ii, dd) WHERE x.ii = 20
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*"i" AS "ii", "d" AS "dd", "ts" AS "ts".*
+
+# a column behind a list that is shorter than the table
+query II
+EXPLAIN SELECT count(*) FROM s.dates AS x(ii) WHERE x.d = DATE '1970-08-22'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*"i" AS "ii", duckdb_date\("d"\) AS "d", "ts" AS "ts".*
+
+# the date column is named i here
+query II
+EXPLAIN SELECT count(*) FROM s.dates AS x(d, i) WHERE x.i = DATE '1970-08-22'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*"i" AS "d", duckdb_date\("d"\) AS "i".*
+
+# a NATURAL JOIN is pushed down with the conversions of both tables
+query II
+EXPLAIN SELECT count(*) FROM s.dates AS x(ii, dd) NATURAL JOIN s.e AS y(k, dd)
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_date\("d"\) AS "dd".*duckdb_date\("d"\) AS "dd".*
+
+# not pushed down: a column of a type that the pushdown does not write is found through its alias, and a list with
+# a name that SQLite changes (one that repeats, also behind a list that is shorter than the table, true and false)
+query II
+EXPLAIN SELECT count(x.mm) FROM s.times AS x(ii, mm)
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.dup AS x(a, a, a_1) WHERE x.a_1 = DATE '2020-01-01'
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.dup AS x(a, A, a_1) WHERE x.a_1 = DATE '1970-08-22'
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.dup AS x(d) WHERE x.d = 20
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.renamed AS x("true", column1) JOIN s.flags AS y ON y."true" = 1 WHERE x.column1 = DATE '1970-08-22'
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.renamed AS x("FALSE", column1) WHERE x.column1 = DATE '2020-01-01'
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# the DDL of a view is written as before, without the conversion; DuckDB reads the view with it
+statement ok
+CREATE VIEW s.vv AS SELECT x.ii FROM s.dates AS x(ii, dd) WHERE x.dd = DATE '1970-08-22'
+
+query I
+SELECT * FROM s.vv
+----
+20
+
+query I
+SELECT sql FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''vv''')
+----
+<REGEX>:.*"d" AS "dd".*

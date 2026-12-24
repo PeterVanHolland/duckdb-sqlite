@@ -3557,10 +3557,27 @@ string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref) {
 	vector<string> reads;
 	// the columns are listed explicitly for a table with generated columns, which DuckDB does not read
 	bool requires_conversion = !ref.column_name_alias.empty() || table->generated_columns;
+	case_insensitive_set_t bound_names;
 	for (auto &column : columns.Logical()) {
 		auto column_name = WriteIdentifier(column.Name());
+		bool is_used = all_columns_referenced || referenced_columns.count(column.Name().GetIdentifierName()) > 0;
+		// the statement uses the name that a column alias list gives the column. Its own name still counts, so that no
+		// conversion is lost: the names are collected for the whole statement. The DDL of a view is written as before:
+		// with one more conversion it would be refused, and DuckDB's text of the list fails in SQLite
+		if (!statement_mode && !ref.column_name_alias.empty()) {
+			auto index = column.Logical().index;
+			auto &bound_name = index < ref.column_name_alias.size() ? ref.column_name_alias[index] : column.Name();
+			auto &name = bound_name.GetIdentifierName();
+			bool is_keyword = StringUtil::CIEquals(name, "true") || StringUtil::CIEquals(name, "false");
+			if (is_keyword || !bound_names.insert(name).second) {
+				// SQLite renames a result column that is named true or false, and DuckDB and SQLite give a column
+				// whose name repeats different names
+				throw SQLitePushdownNotSupported("a column alias list with a name that SQLite changes");
+			}
+			is_used = is_used || referenced_columns.count(name) > 0;
+		}
 		string read;
-		if (all_columns_referenced || referenced_columns.count(column.Name().GetIdentifierName()) > 0) {
+		if (is_used) {
 			// a column that is not used by the query is not converted - its type can be one that is not pushed down
 			read = SQLiteColumnRead(*table, column, column_name);
 		}
