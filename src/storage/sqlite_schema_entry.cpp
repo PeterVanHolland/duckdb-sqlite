@@ -136,6 +136,14 @@ void RewriteDuckDBOperatorsForSQLite(ParsedExpression &expr) {
 		auto &func = expr.Cast<FunctionExpression>();
 		auto *sqlite_op = SQLiteUtils::ToSQLiteOperator(func.FunctionName().GetIdentifierName());
 		if (sqlite_op) {
+			if (func.FunctionName().EndsWith("~~*")) {
+				// DuckDB reads the SQL back and its LIKE does not ignore case
+				for (auto &argument : func.GetArgumentsMutable()) {
+					vector<unique_ptr<ParsedExpression>> operands;
+					operands.push_back(std::move(argument.GetExpressionMutable()));
+					argument.GetExpressionMutable() = make_uniq<FunctionExpression>("lower", std::move(operands));
+				}
+			}
 			func.SetFunctionName(sqlite_op);
 		}
 	}
