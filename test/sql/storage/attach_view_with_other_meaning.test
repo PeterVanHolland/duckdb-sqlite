@@ -6,6 +6,8 @@ require sqlite_scanner
 
 require json
 
+require icu
+
 statement ok
 ATTACH '{TEST_DIR}/attach_view_with_other_meaning.db' AS s (TYPE SQLITE)
 
