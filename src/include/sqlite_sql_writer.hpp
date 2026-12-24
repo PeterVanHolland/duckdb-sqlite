@@ -68,6 +68,29 @@ struct SQLiteRelation {
 	vector<LogicalType> types;
 };
 
+//! Arithmetic of DOUBLE values that SQLite computes, with the arithmetic of its operands
+struct SQLiteFloatArithmetic {
+	//! The operand that is being written
+	optional_ptr<const ParsedExpression> operand;
+	//! The written operands that are not arithmetic themselves, and the arithmetic in postfix notation ('x' is the
+	//! next operand) - the arguments of duckdb_float_arithmetic
+	vector<string> arguments;
+	string program;
+	//! The operands that are not constants, without duplicates
+	vector<string> operands;
+	//! Whether all of them are columns of tables
+	bool only_columns = true;
+	//! Whether an operation can yield a NaN
+	bool can_be_nan = false;
+};
+
+//! A written operand of such arithmetic
+struct SQLiteFloatOperand {
+	string sql;
+	bool can_be_infinite = true;
+	bool can_be_zero = true;
+};
+
 //! The result of serializing a query or statement for SQLite
 struct SQLiteWriterResult {
 	//! Statements executed before the main statement (e.g. creating the table of a CREATE TABLE AS)
@@ -159,6 +182,8 @@ private:
 	SQLiteTableEntry &GetTargetTable(const TableRef &ref);
 	//! Whether a FROM clause item provides a column with the given name
 	bool ProvidesColumn(const TableRef &ref, const Identifier &name);
+	//! The column a reference refers to, if it is a column of one of the base tables in scope
+	optional_ptr<const ColumnDefinition> FindTableColumn(const ColumnRefExpression &column_ref);
 	//! The target table column a reference refers to, if it is a reference to a column of the target of a DML
 	//! statement
 	optional_ptr<const ColumnDefinition> ResolveTargetColumn(const ColumnRefExpression &column_ref);
@@ -211,6 +236,17 @@ private:
 	//! overflow_minimum is the minimum of the type of an integer division, which overflows when divided by -1
 	string WriteDivision(const ParsedExpression &left, const ParsedExpression &right, bool integer_division,
 	                     const string &overflow_minimum = string());
+	//! The division of the written operands x and y
+	string WriteDivision(string x, const string &y, const ParsedExpression &right, bool integer_division,
+	                     const string &overflow_minimum = string());
+	//! Arithmetic of DOUBLE values (+ - * /). SQLite yields NULL for a NaN, so the outermost arithmetic expression
+	//! raises the NaN error when it is NULL although none of its operands is. That writes the operands again: if
+	//! one is not a column of a table, duckdb_float_arithmetic computes the whole expression instead
+	string WriteFloatArithmetic(const FunctionExpression &func, const string &name, const ParsedExpression &left,
+	                            const ParsedExpression &right);
+	//! Writes an operand of floating point arithmetic and adds it to the arithmetic, unless it is such arithmetic
+	//! itself (which adds its operands)
+	SQLiteFloatOperand WriteFloatOperand(SQLiteFloatArithmetic &arithmetic, const ParsedExpression &expr);
 	string WriteLike(const string &name, const vector<FunctionArgument> &children);
 	string WriteWindow(const WindowExpression &window);
 	string WriteOperator(const OperatorExpression &op);
@@ -241,6 +277,8 @@ private:
 	//! Whether a view is serialized - which is stored, so it cannot use the functions of the extension, and is read
 	//! back by DuckDB, so it can only use SQL that DuckDB understands
 	bool statement_mode;
+	//! The floating point arithmetic whose operand is being written
+	optional_ptr<SQLiteFloatArithmetic> float_arithmetic;
 	//! The CTE names visible at the current position in the query
 	vector<reference<const CommonTableExpressionMap>> cte_scopes;
 	//! The tables in scope at the current position in the query (e.g. the FROM clause of the enclosing SELECT)

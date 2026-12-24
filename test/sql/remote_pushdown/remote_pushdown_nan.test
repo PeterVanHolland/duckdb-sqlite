@@ -1,0 +1,429 @@
+# name: test/sql/remote_pushdown/remote_pushdown_nan.test
+# description: The arithmetic of SQLite yields NULL for a NaN - the remote pushdown raises the NaN error instead of using the NULL
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_nan.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_nan.db' AS s (TYPE SQLITE)
+
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE t(k INTEGER, d DOUBLE, e DOUBLE, i INTEGER)')
+
+# 9e999 is infinity
+statement ok
+FROM sqlite_query(l, 'INSERT INTO t VALUES (1, 9e999, 9e999, 1), (2, -9e999, 9e999, 2), (3, 0.0, 9e999, 0), (4, 2.5, 1e308, 4), (5, NULL, 1.0, NULL), (6, 9e999, 1.0, 0), (7, 1.0, NULL, 3)')
+
+# DuckDB computes a NaN for the infinite values
+query IIIIIII
+SELECT k, d - d, d + e, d * e, e / d, (e * 10) - (e * 10), d * i FROM l.t ORDER BY k
+----
+1	nan	inf	inf	nan	nan	inf
+2	nan	nan	-inf	nan	nan	-inf
+3	0.0	inf	nan	inf	nan	0.0
+4	0.0	1e+308	inf	4e+307	nan	10.0
+5	NULL	NULL	NULL	NULL	0.0	NULL
+6	nan	inf	inf	0.0	0.0	nan
+7	0.0	NULL	NULL	NULL	NULL	3.0
+
+# SQLite computes NULL - which is not returned, used by a function, compared, counted or grouped
+foreach expression d-d d+e d*e e/d (e*10)-(e*10) d*0 d*i (d-d)*2+1 -(d-d) abs(d-d) coalesce(d*0,7) greatest(d*0,1.0)
+
+statement error
+SELECT k, {expression} FROM s.t ORDER BY k
+----
+NaN cannot be represented in SQLite
+
+endloop
+
+# operands that are not columns: the operation that can yield a NaN is computed by a function
+foreach expression abs(d)-abs(e) abs(d)+(-e) abs(d)*i abs(d)/abs(e) abs(abs(d-e)-e)-e
+
+statement error
+SELECT k, {expression} FROM s.t ORDER BY k
+----
+NaN cannot be represented in SQLite
+
+endloop
+
+statement error
+SELECT k, (abs(e) * 'inf'::DOUBLE - 'inf'::DOUBLE) + i FROM s.t ORDER BY k
+----
+NaN cannot be represented in SQLite
+
+# an infinite constant
+statement error
+SELECT k, d - 'inf'::DOUBLE FROM s.t ORDER BY k
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT k, d * 'inf'::DOUBLE FROM s.t ORDER BY k
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT k, (d - d) IS NULL, CASE WHEN d - d > 0 THEN 1 ELSE 2 END FROM s.t ORDER BY k
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT count(*), sum(k) FROM s.t WHERE (d - d) IS NULL
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT count(*), sum(k) FROM s.t WHERE coalesce(d * 0, 7) = 7
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT count(*), sum(k) FROM s.t WHERE d - d <> 0
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT count(d - d), max(d * e) FROM s.t
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT max(d) - max(e) FROM s.t
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT d - d AS x, count(*) FROM s.t GROUP BY d - d ORDER BY 1
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT k FROM s.t ORDER BY d - d, k
+----
+NaN cannot be represented in SQLite
+
+# a NULL operand is still NULL, and an infinite result is returned
+foreach db l s
+
+query IIIIIIII
+SELECT k, d - d, d + e, d * e, e / d, d / e IS NULL, d - e - d, e - d - e FROM {db}.t WHERE k IN (4, 5, 7) ORDER BY k
+----
+4	0.0	1e+308	inf	4e+307	false	-1e+308	0.0
+5	NULL	NULL	NULL	NULL	true	NULL	NULL
+7	0.0	NULL	NULL	NULL	true	NULL	NULL
+
+query IIIIIII
+SELECT k, abs(d) - e, abs(d) * i, abs(e) / abs(d), abs(d) / abs(e) IS NULL, abs(abs(d - e) - e) - e, d + NULL::DOUBLE FROM {db}.t WHERE k IN (4, 5, 7) ORDER BY k
+----
+4	-1e+308	10.0	4e+307	false	-1e+308	NULL
+5	NULL	NULL	NULL	true	NULL	NULL
+7	NULL	3.0	NULL	true	NULL	NULL
+
+query IIIII
+SELECT k, d + e, d * i, d / i, d - '-inf'::DOUBLE FROM {db}.t WHERE k = 1 ORDER BY k
+----
+1	inf	inf	inf	inf
+
+# a NULL operand next to a NaN: NULL
+query III
+SELECT k, (e * 'inf'::DOUBLE - 'inf'::DOUBLE) + d, (abs(e) * 'inf'::DOUBLE - 'inf'::DOUBLE) + d FROM {db}.t WHERE k = 5
+----
+5	NULL	NULL
+
+query IIII
+SELECT abs(d) + abs(d) = 5, abs(d) - abs(e) < -9e307, abs(d) * abs(d) = 6.25, abs(d) / abs(d) = 1 FROM {db}.t WHERE k = 4
+----
+true	true	true	true
+
+query II
+SELECT count(d - e), max(d) - min(e) FROM {db}.t WHERE k >= 2
+----
+4	inf
+
+endloop
+
+# the check is one for an arithmetic expression, on the operands that are not arithmetic themselves
+query II
+EXPLAIN SELECT k, d - e - d FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*coalesce\(\(\("d" - "e"\) - "d"\), CASE WHEN "d" IS NOT NULL AND "e" IS NOT NULL THEN duckdb_nan\(\) END\).*
+
+query II
+EXPLAIN SELECT k, d / e, d * i FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*ELSE CAST\("d" AS DOUBLE\) / "e" END\), CASE WHEN "d" IS NOT NULL AND "e" IS NOT NULL THEN duckdb_nan\(\) END\).*coalesce\(\("d" \* "i"\), CASE WHEN "d" IS NOT NULL AND "i" IS NOT NULL THEN duckdb_nan\(\) END\).*
+
+# an operand that is not a column of a table is not written again for the check
+query II
+EXPLAIN SELECT k, abs(d - e) * (d + e) / abs(e) - d * 2 FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_float_arithmetic\('xxx\+\*x/xx\*-', abs\(coalesce\(\("d" - "e"\), CASE WHEN "d" IS NOT NULL AND "e" IS NOT NULL THEN duckdb_nan\(\) END\)\), "d", "e", abs\("e"\), "d", 2\).*
+
+query II
+EXPLAIN SELECT abs(d) + abs(d) = 5, abs(d) - abs(e) < -9e307, abs(d) * abs(d) = 6.25, abs(d) / abs(d) = 1 FROM s.t WHERE k = 4 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_float_arithmetic\('xx\+', abs\("d"\), abs\("d"\)\).*duckdb_float_arithmetic\('xx-', abs\("d"\), abs\("e"\)\).*duckdb_float_arithmetic\('xx\*', abs\("d"\), abs\("d"\)\).*duckdb_float_arithmetic\('xx/', abs\("d"\), abs\("d"\)\).*
+
+# arithmetic that cannot yield a NaN is not checked
+query II
+EXPLAIN SELECT k, d * 1.5 + 1, d / 2, i / k, i * 2, abs(d) * 2 + 1 FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(\("d" \* 1.5\) \+ 1\).*\(\(abs\("d"\) \* 2\) \+ 1\).*
+
+query II
+EXPLAIN SELECT k, d * 1.5 + 1, d / 2, i / k, i * 2, abs(d) * 2 + 1 FROM s.t ORDER BY k
+----
+physical_plan	<!REGEX>:(?s).*(duckdb_nan|duckdb_f).*
+
+# SQLite replaces a column of a subquery or of a CTE with its expression: it is not written again either
+query II
+EXPLAIN WITH q0 AS NOT MATERIALIZED (SELECT k, d AS x, e FROM s.t), q1 AS NOT MATERIALIZED (SELECT k, x - e AS x, e FROM q0) SELECT k, x - e FROM q1 ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT "k", duckdb_float_arithmetic\('xx-', "x", "e"\) AS "x", "e" FROM "q0"\) SELECT "k", duckdb_float_arithmetic\('xx-', "x", "e"\).*
+
+query II
+EXPLAIN SELECT k, x - e FROM (SELECT k, d AS x, e FROM s.t) q ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT "k", duckdb_float_arithmetic\('xx-', "x", "e"\).*
+
+statement error
+WITH q0 AS NOT MATERIALIZED (SELECT k, d AS x, e FROM s.t), q1 AS NOT MATERIALIZED (SELECT k, x - e AS x, e FROM q0) SELECT k, x - e FROM q1 ORDER BY k
+----
+NaN cannot be represented in SQLite
+
+foreach db l s
+
+query II
+WITH q0 AS NOT MATERIALIZED (SELECT k, d AS x, e FROM {db}.t), q1 AS NOT MATERIALIZED (SELECT k, x - e AS x, e FROM q0) SELECT k, x - e FROM q1 WHERE k IN (3, 5, 6, 7) ORDER BY k
+----
+3	-inf
+5	NULL
+6	inf
+7	NULL
+
+endloop
+
+# a column without a table name next to a subquery is not known to be a column of a table
+query II
+EXPLAIN SELECT k, d - e FROM s.t JOIN (SELECT k AS kk FROM s.t) q ON k = kk ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT "k", duckdb_float_arithmetic\('xx-', "d", "e"\).*
+
+# the columns of the tables of a join, and of the table that a statement writes, are columns of tables
+query II
+EXPLAIN SELECT a.k, a.d - b.e FROM s.t a JOIN s.t b ON a.k = b.k ORDER BY a.k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*coalesce\(\("a"\."d" - "b"\."e"\), CASE WHEN "a"\."d" IS NOT NULL AND "b"\."e" IS NOT NULL THEN duckdb_nan\(\) END\).*
+
+query II
+EXPLAIN UPDATE s.t SET d = d * i WHERE d - e < 0
+----
+physical_plan	<REGEX>:(?s).*UPDATE "t" SET "d" = coalesce\(\("d" \* "i"\), CASE WHEN "d" IS NOT NULL AND "i" IS NOT NULL THEN duckdb_nan\(\) END\) WHERE \(coalesce\(\("d" - "e"\), CASE WHEN "d" IS NOT NULL AND "e" IS NOT NULL THEN duckdb_nan\(\) END\) < 0\.0\).*
+
+# more columns than are checked for NULL, and a view that SQLite stores with arithmetic of constants only
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE w(c1 DOUBLE, c2 DOUBLE, c3 DOUBLE, c4 DOUBLE, c5 DOUBLE, c6 DOUBLE, c7 DOUBLE, c8 DOUBLE, c9 DOUBLE)')
+
+statement ok
+FROM sqlite_query(l, 'CREATE VIEW constants AS SELECT (1e0 + 2e0) - (3e0 + 4e0) AS x FROM w')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO w VALUES (9, 1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 1, NULL), (9e999, 1, 1, 1, 1, 1, 1, 1, 9e999)')
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_nan.db' AS s (TYPE SQLITE)
+
+query II
+EXPLAIN SELECT c1 - c2 - c3 - c4 - c5 - c6 - c7 - c8 FROM s.w ORDER BY c2
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*coalesce\(\(\(\(\(\(\(\("c1" - "c2"\) - "c3"\) - "c4"\) - "c5"\) - "c6"\) - "c7"\) - "c8"\), CASE WHEN "c1" IS NOT NULL AND .*"c8" IS NOT NULL THEN duckdb_nan\(\) END\).*
+
+query II
+EXPLAIN SELECT c1 - c2 - c3 - c4 - c5 - c6 - c7 - c8 - c9 FROM s.w ORDER BY c2
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_float_arithmetic\('xx-x-x-x-x-x-x-x-', "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"\).*
+
+statement error
+SELECT c1 - c2 - c3 - c4 - c5 - c6 - c7 - c8 - c9 FROM s.w ORDER BY c2
+----
+NaN cannot be represented in SQLite
+
+query II
+EXPLAIN SELECT DISTINCT x FROM s.constants ORDER BY x
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_float_arithmetic\('xx\+xx\+-', 1\.0, 2\.0, 3\.0, 4\.0\).*
+
+query I
+SELECT DISTINCT x FROM s.constants ORDER BY x
+----
+-4.0
+
+foreach db l s
+
+query I
+SELECT c1 - c2 - c3 - c4 - c5 - c6 - c7 - c8 - c9 FROM {db}.w WHERE c1 < 10 ORDER BY c1
+----
+NULL
+1.0
+
+endloop
+
+# the function checks what it is called with
+query III
+SELECT * FROM sqlite_query(s, 'SELECT duckdb_float_arithmetic(''xx/x-'', 9, 3, 0.5), duckdb_float_arithmetic(''xx*'', 9, NULL), duckdb_float_arithmetic(''x'', 7)')
+----
+2.5	NULL	7.0
+
+foreach call duckdb_float_arithmetic() duckdb_float_arithmetic(''xx?'',9,3) duckdb_float_arithmetic(''xx'',9,3) duckdb_float_arithmetic(''x+'',9) duckdb_float_arithmetic(''xx+'',9) duckdb_float_arithmetic(''x'',9,3) duckdb_float_arithmetic('''')
+
+statement error
+SELECT * FROM sqlite_query(s, 'SELECT {call}')
+----
+operands do not match the arithmetic
+
+endloop
+
+statement error
+SELECT * FROM sqlite_query(s, 'SELECT duckdb_float_arithmetic(''xx-'', 9e999, 9e999)')
+----
+NaN cannot be represented in SQLite
+
+# the function takes 100 operands, arithmetic with more is executed locally
+query II
+EXPLAIN SELECT k, abs(d) - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*duckdb_float_arithmetic\('xx-.*
+
+query II
+EXPLAIN SELECT k, abs(d) - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d FROM s.t ORDER BY k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+foreach db l s
+
+query III
+SELECT k, abs(d) - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d, abs(d) - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d - d FROM {db}.t WHERE k = 4
+----
+4	-245.0	-247.5
+
+endloop
+
+# a RANGE frame with an infinite offset adds it to the infinite values inside SQLite: it is executed locally
+foreach db l s
+
+query II
+SELECT k, count(*) OVER (ORDER BY d RANGE BETWEEN 'inf'::DOUBLE PRECEDING AND CURRENT ROW) FROM {db}.t WHERE k IN (2, 3) ORDER BY k
+----
+2	1
+3	2
+
+endloop
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY d RANGE BETWEEN 'inf'::DOUBLE PRECEDING AND CURRENT ROW) FROM s.t ORDER BY k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT k, count(*) OVER (ORDER BY d RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM s.t ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+# other division semantics are executed locally
+statement ok
+SET ieee_floating_point_ops = false
+
+query II
+EXPLAIN SELECT k, d / e FROM s.t ORDER BY k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+statement ok
+RESET ieee_floating_point_ops
+
+# statements that write fail and change nothing, also for the rows before the NaN
+statement ok
+CREATE TABLE s.c (k INTEGER, x DOUBLE)
+
+statement error
+UPDATE s.t SET d = d * i WHERE k >= 4
+----
+NaN cannot be represented in SQLite
+
+statement error
+DELETE FROM s.t WHERE d * i >= 10
+----
+NaN cannot be represented in SQLite
+
+statement error
+INSERT INTO s.c SELECT k, d * i FROM s.t WHERE k >= 4
+----
+NaN cannot be represented in SQLite
+
+statement error
+UPDATE s.t SET k = k + 100 WHERE coalesce(d * 0, 7) = 7
+----
+NaN cannot be represented in SQLite
+
+statement error
+DELETE FROM s.t WHERE (d - d) IS NULL
+----
+NaN cannot be represented in SQLite
+
+statement error
+CREATE TABLE s.c2 AS SELECT k, d - e AS x FROM s.t
+----
+NaN cannot be represented in SQLite
+
+query IIII
+SELECT k, d, e, i FROM l.t ORDER BY k
+----
+1	inf	inf	1
+2	-inf	inf	2
+3	0.0	inf	0
+4	2.5	1e+308	4
+5	NULL	1.0	NULL
+6	inf	1.0	0
+7	1.0	NULL	3
+
+query I
+SELECT count(*) FROM l.c
+----
+0
+
+statement error
+SELECT * FROM l.c2
+----
+does not exist
+
+# a view is stored with the arithmetic of SQLite, and read with the check
+statement ok
+CREATE VIEW s.v AS SELECT k, d - d AS x FROM s.t
+
+query I
+SELECT sql FROM sqlite_query(l, 'SELECT sql FROM sqlite_master WHERE name = ''v''')
+----
+CREATE VIEW "v" AS SELECT "k", ("d" - "d") AS "x" FROM "t"
+
+statement error
+SELECT k, x FROM s.v ORDER BY k
+----
+NaN cannot be represented in SQLite
+
+query II
+SELECT k, x FROM s.v WHERE k IN (3, 4, 5) ORDER BY k
+----
+3	0.0
+4	0.0
+5	NULL

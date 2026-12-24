@@ -19,6 +19,9 @@ namespace duckdb {
 //! triggers stored in a database file).
 class SQLiteFunctions {
 public:
+	//! The number of operands that duckdb_float_arithmetic takes
+	static constexpr idx_t MAX_ARITHMETIC_OPERANDS = 100;
+
 	static void Register(sqlite3 *db);
 
 	//! Convert a DuckDB value to the value that represents it in SQLite - the inverse of SQLiteUtils::ToDuckDBValue
