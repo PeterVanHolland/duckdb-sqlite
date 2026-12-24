@@ -173,6 +173,21 @@ private:
 	//! The WHERE clause of an UPDATE / DELETE with the given condition, which checks the values of the columns the
 	//! statement reads
 	string WriteDMLCondition(const string &condition);
+	//! The conditions that raise the error of the table scan for a value whose storage class does not match the type
+	//! of its column, for the columns of a table that are read
+	vector<string> WriteStorageChecks(const SQLiteTableEntry &table, const string &qualifier,
+	                                  const std::function<bool(const ColumnDefinition &)> &is_read);
+	//! The filters on a table that the table scan evaluates in SQLite as well, before it checks a row. They are
+	//! written with the table as well as in the condition that they are part of
+	vector<string> WriteScanFilters(const BaseTableRef &ref, const SQLiteTableEntry &table);
+	//! The column of the table that an expression is such a filter on (nullptr if it is none)
+	optional_ptr<const ColumnDefinition> GetScanFilterColumn(const ParsedExpression &expr, const BaseTableRef &ref,
+	                                                         const SQLiteTableEntry &table);
+	//! Whether the table is the only one in scope that has a column with the name
+	bool IsOnlyTableWithColumn(const BaseTableRef &ref, const Identifier &name);
+	//! A FROM clause, with the condition of its statement and the SELECT that it belongs to (if any)
+	string WriteFromClause(const TableRef &from, optional_ptr<const ParsedExpression> condition,
+	                       optional_ptr<const SelectNode> select = nullptr);
 	//! A copy of a SELECT whose references to aliases of its select list are replaced with the aliased expressions
 	//! (nullptr if it has none) - SQLite resolves aliases in fewer places than DuckDB
 	unique_ptr<QueryNode> ExpandSelectAliases(const SelectNode &node);
@@ -188,7 +203,9 @@ private:
 	string GetResultColumnName(const QueryNode &node);
 
 	string WriteTableRef(const TableRef &ref);
-	string WriteBaseTableRef(const BaseTableRef &ref);
+	//! A table of a FROM clause. Without flattened SQLite joins a table that is read through a subquery without its
+	//! indexes. With repeated SQLite reads such a subquery again for every row of the left side of the join
+	string WriteBaseTableRef(const BaseTableRef &ref, bool flattened = true, bool repeated = false);
 	//! Rename the columns of a relation (SQLite has no column alias lists for relations)
 	string WriteColumnAliases(const string &relation, const vector<Identifier> &aliases, const vector<string> &names,
 	                          const string &alias);
@@ -271,6 +288,15 @@ private:
 	bool result_value = false;
 	//! Whether column references are written without their table (in a RETURNING list)
 	bool unqualified_columns = false;
+	//! A condition (of the statement or of a join) with the part of the FROM clause that is being written whose
+	//! tables it filters
+	struct FilterSource {
+		reference<const ParsedExpression> condition;
+		reference<const TableRef> tables;
+	};
+	vector<FilterSource> filter_sources;
+	//! The SELECT whose FROM clause is being written (if any)
+	optional_ptr<const SelectNode> from_select;
 	//! The names of the columns that are referenced by the query, and whether it could reference all columns (e.g.
 	//! with a star)
 	case_insensitive_set_t referenced_columns;

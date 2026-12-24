@@ -253,7 +253,7 @@ physical_plan	<REGEX>:(?s).*Sqlite Query.*sum\("i"\) OVER \(PARTITION BY "g" ORD
 query II
 EXPLAIN SELECT i FROM s.t QUALIFY row_number() OVER (PARTITION BY g ORDER BY i) = 1
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT "i" FROM \(SELECT "i", \(row_number\(\) OVER \(PARTITION BY "g" ORDER BY "i" ASC NULLS LAST\) = 1\) AS "__qualify" FROM "t"\) WHERE "__qualify".*
+physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT "i" FROM \(SELECT "i", \(row_number\(\) OVER \(PARTITION BY "g" ORDER BY "i" ASC NULLS LAST\) = 1\) AS "__qualify" FROM \(SELECT \* FROM "t" WHERE duckdb_check_type\("i", 'BIGINT', 'i'\) AND duckdb_check_type\("g", 'BIGINT', 'g'\)\) AS "t"\) WHERE "__qualify".*
 
 query II
 EXPLAIN SELECT DISTINCT ON (g) g, i FROM s.t ORDER BY g, i DESC

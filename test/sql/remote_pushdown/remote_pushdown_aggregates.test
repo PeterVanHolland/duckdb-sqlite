@@ -284,7 +284,7 @@ physical_plan	<!REGEX>:(?s).*Sqlite Query.*
 query II
 EXPLAIN SELECT sum(i) FROM s.t HAVING sum(i) > 100
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT duckdb_sum\("i"\) AS "sum\(i\)" FROM "t" HAVING \(sum\("i"\) > 100\).*
+physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT duckdb_sum\("i"\) AS "sum\(i\)" FROM \(SELECT \* FROM "t" WHERE duckdb_check_type\("i", 'BIGINT', 'i'\)\) AS "t" HAVING \(sum\("i"\) > 100\).*
 
 # SQLite only accepts it when the select list has an aggregate - otherwise it is a filter over the SELECT
 query II

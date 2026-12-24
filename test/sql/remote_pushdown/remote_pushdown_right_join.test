@@ -1,0 +1,272 @@
+# name: test/sql/remote_pushdown/remote_pushdown_right_join.test
+# description: A RIGHT or FULL JOIN is pushed down only when its right side is a plain table
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_right_join.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_right_join.db' AS s (TYPE SQLITE)
+
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE a(k INTEGER PRIMARY KEY, x INTEGER)')
+
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE b(k INTEGER PRIMARY KEY, d DATE)')
+
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE c(d DATE PRIMARY KEY, y INTEGER)')
+
+statement ok
+FROM sqlite_query(l, 'CREATE VIEW vb AS SELECT k, d FROM b')
+
+statement ok
+FROM sqlite_query(l, 'CREATE VIEW vr AS SELECT a.x AS x, b.d AS d FROM a RIGHT JOIN b ON a.k = b.k')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO b VALUES (2, ''2020-01-02''), (3, ''2020-01-03''), (4, ''2020-01-04'')')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO c VALUES (''2020-01-03'', 1), (''2020-01-05'', 2)')
+
+# the results are the same with and without remote pushdown
+foreach db l s
+
+# a table whose columns are converted
+query II
+SELECT b.k, c.d FROM {db}.b RIGHT JOIN {db}.c ON b.d = c.d ORDER BY c.d
+----
+3	2020-01-03
+NULL	2020-01-05
+
+query II
+SELECT b.k, c.d FROM {db}.b FULL JOIN {db}.c ON b.d = c.d ORDER BY b.k, c.d
+----
+2	NULL
+3	2020-01-03
+4	NULL
+NULL	2020-01-05
+
+# a view
+query II
+SELECT a.x, vb.k FROM {db}.a RIGHT JOIN {db}.vb ON a.k = vb.k ORDER BY vb.k
+----
+20	2
+30	3
+NULL	4
+
+# a subquery
+query II
+SELECT a.x, q.k FROM {db}.a RIGHT JOIN (SELECT k FROM {db}.b) q ON a.k = q.k ORDER BY q.k
+----
+20	2
+30	3
+NULL	4
+
+query II
+SELECT a.x, q.k FROM {db}.a FULL JOIN (SELECT k FROM {db}.b) q ON a.k = q.k ORDER BY a.x, q.k
+----
+10	NULL
+20	2
+30	3
+NULL	4
+
+# a CTE
+query II
+WITH q AS (SELECT k FROM {db}.b) SELECT a.x, q.k FROM {db}.a RIGHT JOIN q ON a.k = q.k ORDER BY q.k
+----
+20	2
+30	3
+NULL	4
+
+# a join in parentheses
+query II
+SELECT a.x, b2.k FROM {db}.a RIGHT JOIN ({db}.b b2 JOIN {db}.b b3 ON b2.k = b3.k) ON a.k = b2.k ORDER BY b2.k
+----
+20	2
+30	3
+NULL	4
+
+# a list of values
+query II
+SELECT a.x, v.k FROM {db}.a RIGHT JOIN (VALUES (2), (5)) v(k) ON a.k = v.k ORDER BY v.k
+----
+20	2
+NULL	5
+
+# a table of which no column is read
+query I
+SELECT a.x FROM {db}.a RIGHT JOIN {db}.c ON a.k = 2 ORDER BY a.x
+----
+20
+20
+
+query I
+SELECT a.x FROM {db}.a FULL JOIN {db}.c ON a.k = 2 ORDER BY a.x
+----
+10
+20
+20
+30
+
+endloop
+
+# SQLite reads anything but a plain table again for every row of the left side as the right side of these joins
+query II
+EXPLAIN SELECT b.k, c.d FROM s.b RIGHT JOIN s.c ON b.d = c.d
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT b.k, c.d FROM s.b FULL JOIN s.c ON b.d = c.d
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT a.x, vb.k FROM s.a RIGHT JOIN s.vb ON a.k = vb.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT a.x, q.k FROM s.a RIGHT JOIN (SELECT k FROM s.b) q ON a.k = q.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT a.x, q.k FROM s.a FULL JOIN (SELECT k FROM s.b) q ON a.k = q.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN WITH q AS (SELECT k FROM s.b) SELECT a.x, q.k FROM s.a RIGHT JOIN q ON a.k = q.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT a.x, b2.k FROM s.a RIGHT JOIN (s.b b2 JOIN s.b b3 ON b2.k = b3.k) ON a.k = b2.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT a.x, v.k FROM s.a RIGHT JOIN (VALUES (2), (5)) v(k) ON a.k = v.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# also in a subquery
+query II
+EXPLAIN SELECT count(*) FROM (SELECT q.k FROM s.a RIGHT JOIN (SELECT k FROM s.b) q ON a.k = q.k) t
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# a plain table is read through its indexes
+query II
+EXPLAIN SELECT a.x FROM s.a RIGHT JOIN s.c ON a.k = 2
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*RIGHT JOIN "c" ON .*
+
+query II
+EXPLAIN SELECT a.x FROM s.a FULL JOIN s.c ON a.k = 2
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*FULL JOIN "c" ON .*
+
+# the left side is read once
+query II
+EXPLAIN SELECT q.x FROM (SELECT x FROM s.a) q RIGHT JOIN s.c ON q.x = 20
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(SELECT "x" FROM .*\) AS "q" RIGHT JOIN "c" ON .*
+
+# SQLite builds an index for the right side of the other joins
+query II
+EXPLAIN SELECT a.x, q.k FROM s.a LEFT JOIN (SELECT k FROM s.b) q ON a.k = q.k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*LEFT JOIN \(SELECT "k" FROM .*\) AS "q" ON .*
+
+query II
+EXPLAIN SELECT a.x, vb.k FROM s.a JOIN s.vb ON a.k = vb.k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*JOIN \(SELECT "k", "d" FROM .*\) AS "vb" ON .*
+
+# a CREATE TABLE AS with such a join is not sent as a statement
+query II
+EXPLAIN CREATE TABLE s.t1 AS SELECT a.x, b2.k FROM s.a RIGHT JOIN (s.b b2 JOIN s.b b3 ON b2.k = b3.k) ON a.k = b2.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+statement ok
+CREATE TABLE s.t1 AS SELECT a.x, b2.k FROM s.a RIGHT JOIN (s.b b2 JOIN s.b b3 ON b2.k = b3.k) ON a.k = b2.k
+
+query II
+SELECT * FROM sqlite_query(s, 'SELECT x, k FROM t1 ORDER BY k')
+----
+20	2
+30	3
+NULL	4
+
+# the other joins are sent with the statement
+query II
+EXPLAIN CREATE TABLE s.t3 AS SELECT a.x, b2.k FROM s.a LEFT JOIN (s.b b2 JOIN s.b b3 ON b2.k = b3.k) ON a.k = b2.k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*INSERT INTO "t3".*LEFT JOIN.*
+
+# the join of a view that a CREATE TABLE AS statement reads is sent with the statement
+query II
+EXPLAIN CREATE TABLE s.t2 AS SELECT x, d FROM s.vr
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*INSERT INTO "t2".*RIGHT JOIN.*
+
+statement ok
+CREATE TABLE s.t2 AS SELECT x, d FROM s.vr
+
+query II
+SELECT * FROM sqlite_query(s, 'SELECT x, d FROM t2 ORDER BY d')
+----
+20	2020-01-02
+30	2020-01-03
+NULL	2020-01-04
+
+# other statements run in DuckDB
+statement ok
+INSERT INTO s.t1 SELECT a.x, q.k + 10 FROM s.a RIGHT JOIN (SELECT k FROM s.b) q ON a.k = q.k
+
+statement ok
+DELETE FROM s.t1 WHERE k IN (SELECT q.k FROM s.a RIGHT JOIN (SELECT k FROM s.b) q ON a.k = q.k WHERE a.x > 20)
+
+query II
+SELECT * FROM sqlite_query(s, 'SELECT x, k FROM t1 ORDER BY k')
+----
+20	2
+NULL	4
+20	12
+30	13
+NULL	14
+
+# a view stores the join
+statement ok
+CREATE VIEW s.vq AS SELECT a.x, q.k FROM s.a RIGHT JOIN (SELECT k FROM s.b) q ON a.k = q.k
+
+query I
+SELECT * FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''vq''')
+----
+CREATE VIEW "vq" AS SELECT "a"."x", "q"."k" FROM ("a" RIGHT JOIN (SELECT "k" FROM "b") AS "q" ON ("a"."k" = "q"."k"))
+
+query II
+SELECT * FROM s.vq ORDER BY k
+----
+20	2
+30	3
+NULL	4
+
+query II
+EXPLAIN SELECT * FROM s.vq
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
