@@ -99,71 +99,19 @@ static void SQLiteCollectColumnReferences(ParsedExpression &expr, case_insensiti
 
 //! Collect the names of all columns that are referenced in a query - and whether all columns could be referenced
 static void SQLiteCollectColumnReferences(QueryNode &node, case_insensitive_set_t &names, bool &all_columns) {
-	for (auto &cte : node.cte_map.map) {
-		if (cte.second->query_node) {
-			SQLiteCollectColumnReferences(*cte.second->query_node, names, all_columns);
-		}
-	}
-	for (auto &modifier : node.modifiers) {
-		switch (modifier->type) {
-		case ResultModifierType::ORDER_MODIFIER:
-			for (auto &order : modifier->Cast<OrderModifier>().orders) {
-				SQLiteCollectColumnReferences(*order.expression, names, all_columns);
-			}
-			break;
-		case ResultModifierType::DISTINCT_MODIFIER:
-			for (auto &target : modifier->Cast<DistinctModifier>().distinct_on_targets) {
-				SQLiteCollectColumnReferences(*target, names, all_columns);
-			}
-			break;
-		default:
-			break;
-		}
-	}
-	std::function<void(TableRef &)> collect_ref = [&](TableRef &ref) {
-		if (ref.type == TableReferenceType::JOIN) {
-			auto &join = ref.Cast<JoinRef>();
-			if (join.ref_type == JoinRefType::NATURAL) {
-				all_columns = true;
-			}
-			for (auto &column : join.using_columns) {
-				names.insert(column.GetIdentifierName());
-			}
-			collect_ref(*join.left);
-			collect_ref(*join.right);
-		} else if (ref.type == TableReferenceType::SUBQUERY) {
-			SQLiteCollectColumnReferences(*ref.Cast<SubqueryRef>().subquery->node, names, all_columns);
-		}
-	};
-	switch (node.type) {
-	case QueryNodeType::SELECT_NODE:
-		if (node.Cast<SelectNode>().from_table) {
-			collect_ref(*node.Cast<SelectNode>().from_table);
-		}
-		break;
-	case QueryNodeType::UPDATE_QUERY_NODE:
-		if (node.Cast<UpdateQueryNode>().from_table) {
-			collect_ref(*node.Cast<UpdateQueryNode>().from_table);
-		}
-		break;
-	case QueryNodeType::DELETE_QUERY_NODE:
-		for (auto &using_clause : node.Cast<DeleteQueryNode>().using_clauses) {
-			collect_ref(*using_clause);
-		}
-		break;
-	case QueryNodeType::INSERT_QUERY_NODE: {
-		auto &insert = node.Cast<InsertQueryNode>();
-		if (insert.select_statement) {
-			SQLiteCollectColumnReferences(*insert.select_statement->node, names, all_columns);
-		}
-		break;
-	}
-	default:
-		break;
-	}
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    node, [&](unique_ptr<ParsedExpression> &child) { SQLiteCollectColumnReferences(*child, names, all_columns); },
-	    [&](TableRef &ref) {});
+	    [&](TableRef &ref) {
+		    if (ref.type != TableReferenceType::JOIN) {
+			    return;
+		    }
+		    // the columns that a join compares without a condition
+		    auto &join = ref.Cast<JoinRef>();
+		    all_columns = all_columns || join.ref_type == JoinRefType::NATURAL;
+		    for (auto &column : join.using_columns) {
+			    names.insert(column.GetIdentifierName());
+		    }
+	    });
 }
 
 void SQLiteSQLWriter::CollectColumnReferences(QueryNode &node) {
@@ -1676,7 +1624,60 @@ static bool SQLiteContainsExpression(const vector<reference<const ParsedExpressi
 	return false;
 }
 
+//! Whether every disjunct compares the same column with constants of one type for equality. The operands are that
+//! column and the constants
+static bool SQLiteGetInOperands(const ConjunctionExpression &disjunction,
+                                vector<reference<const ParsedExpression>> &operands) {
+	LogicalType type;
+	for (auto &child : disjunction.GetChildren()) {
+		vector<reference<const ParsedExpression>> compared;
+		if (child->GetExpressionType() == ExpressionType::COMPARE_EQUAL) {
+			auto &comparison = child->Cast<ComparisonExpression>();
+			compared = {comparison.Left(), comparison.Right()};
+			if (compared[0].get().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				std::swap(compared[0], compared[1]);
+			}
+		} else if (child->GetExpressionType() == ExpressionType::COMPARE_IN) {
+			for (auto &operand : child->Cast<OperatorExpression>().GetChildren()) {
+				compared.push_back(*operand);
+			}
+		} else {
+			return false;
+		}
+		auto &column = compared[0].get();
+		if (column.GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+		    (!operands.empty() && !operands[0].get().Equals(column))) {
+			return false;
+		}
+		if (operands.empty()) {
+			operands.push_back(column);
+		}
+		for (idx_t i = 1; i < compared.size(); i++) {
+			Value value;
+			if (!SQLiteCapabilities::TryGetConstantValue(compared[i].get(), value) ||
+			    (operands.size() > 1 && value.type() != type)) {
+				return false;
+			}
+			type = value.type();
+			operands.push_back(compared[i]);
+		}
+	}
+	return true;
+}
+
 string SQLiteSQLWriter::WriteDisjunction(const ConjunctionExpression &disjunction) {
+	// SQLite can read a table once for every disjunct, and tests the disjunct before the other conditions on the
+	// table then, the checks of its values among them. It does not do that for an IN or for a negation
+	vector<reference<const ParsedExpression>> in_operands;
+	if (!statement_mode && SQLiteGetInOperands(disjunction, in_operands)) {
+		auto written = WriteComparisonOperands(in_operands);
+		auto column = written[0];
+		written.erase(written.begin());
+		return "(" + column + " IN (" + StringUtil::Join(written, ", ") + "))";
+	}
+	auto protect = [&](const string &written) {
+		return statement_mode ? written : "(NOT (NOT " + written + "))";
+	};
 	// conjuncts that every disjunct has are factored out - (a AND b) OR (a AND c) is a AND (b OR c), also in
 	// three-valued logic - so that SQLite can use them (e.g. as a join condition)
 	vector<vector<reference<const ParsedExpression>>> disjuncts;
@@ -1698,7 +1699,7 @@ string SQLiteSQLWriter::WriteDisjunction(const ConjunctionExpression &disjunctio
 		for (idx_t i = 0; i < disjunction.GetChildren().size(); i++) {
 			result += (i > 0 ? " OR " : "") + WriteCondition(*disjunction.GetChildren()[i]);
 		}
-		return result + ")";
+		return protect(result + ")");
 	}
 	string result = "(";
 	for (idx_t i = 0; i < common.size(); i++) {
@@ -1718,7 +1719,7 @@ string SQLiteSQLWriter::WriteDisjunction(const ConjunctionExpression &disjunctio
 		}
 		remaining += (remaining.empty() ? "(" : " OR (") + conjuncts + ")";
 	}
-	return result + " AND (" + remaining + "))";
+	return result + " AND " + protect("(" + remaining + ")") + ")";
 }
 
 //! Whether an expression contains an aggregate or a window function (outside of subqueries)
@@ -3529,7 +3530,24 @@ string SQLiteSQLWriter::WriteColumnAliases(const string &relation, const vector<
 	return result;
 }
 
-string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref) {
+//! The number of conditions that are written as one conjunction
+static constexpr idx_t SQLITE_CONDITION_GROUP_SIZE = 100;
+
+//! A conjunction of conditions. It is as deep as it has conditions, and SQLite limits the depth of an expression, so
+//! that many conditions are written in groups
+static string SQLiteJoinConditions(const vector<string> &conditions) {
+	if (conditions.size() <= SQLITE_CONDITION_GROUP_SIZE) {
+		return StringUtil::Join(conditions, " AND ");
+	}
+	string result;
+	for (idx_t i = 0; i < conditions.size(); i++) {
+		result += i % SQLITE_CONDITION_GROUP_SIZE > 0 ? " AND " : i > 0 ? ") AND (" : "(";
+		result += conditions[i];
+	}
+	return result + ")";
+}
+
+string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref, bool flattened) {
 	if (IsCTEReference(ref)) {
 		auto name = WriteIdentifier(ref.Table());
 		auto alias = ref.alias.empty() ? name : WriteIdentifier(ref.alias);
@@ -3573,25 +3591,212 @@ string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref) {
 		}
 		reads.push_back(read.empty() ? column_name : read);
 	}
-	if (!requires_conversion) {
+	// the table scan raises an error for a value whose storage class does not match the type of its column, among the
+	// rows that match the filters it pushes down
+	string condition;
+	if (!statement_mode) {
+		auto checks = WriteStorageChecks(*table, string(), [&](const ColumnDefinition &column) {
+			// a query refers to a column by the name that a column alias list gives it
+			auto index = column.Logical().index;
+			auto &name = index < ref.column_name_alias.size() ? ref.column_name_alias[index] : column.Name();
+			return all_columns_referenced || referenced_columns.count(name.GetIdentifierName()) > 0;
+		});
+		if (!checks.empty()) {
+			if (!flattened && !create_table_as) {
+				// a CREATE TABLE AS statement cannot be executed in DuckDB instead
+				throw SQLitePushdownNotSupported("checking the values of a table that SQLite would join without "
+				                                 "its indexes");
+			}
+			// SQLite merges this subquery into the query, with its conditions in front of the ones of the query. The
+			// filters keep the checks from the rows that the scan would not read
+			auto conditions = WriteScanFilters(ref, *table);
+			conditions.insert(conditions.end(), checks.begin(), checks.end());
+			condition = SQLiteJoinConditions(conditions);
+			if (create_table_as && conditions.size() > SQLITE_CONDITION_GROUP_SIZE) {
+				// the LIMIT keeps these conditions separate when SQLite builds an index for a join
+				condition += " LIMIT -1";
+			}
+		}
+	}
+	if (!requires_conversion && condition.empty()) {
 		return ref.alias.empty() ? table_name : table_name + " AS " + binding;
 	}
 	// read the columns the way the table scan reads them
 	if (ref.column_name_alias.size() > reads.size()) {
 		throw SQLitePushdownNotSupported("too many column aliases");
 	}
+	// the row id of the table is not part of a star expansion
+	bool reads_rowid =
+	    !all_columns_referenced && referenced_columns.count("rowid") > 0 && !table->ColumnExists(Identifier("rowid"));
 	string result = "(SELECT ";
-	idx_t i = 0;
-	for (auto &column : columns.Logical()) {
-		auto &name = i < ref.column_name_alias.size() ? ref.column_name_alias[i] : column.Name();
-		result += (i > 0 ? ", " : "") + reads[i] + " AS " + WriteIdentifier(name);
-		i++;
+	if (!requires_conversion && !reads_rowid) {
+		result += "*";
+	} else {
+		idx_t i = 0;
+		for (auto &column : columns.Logical()) {
+			auto &name = i < ref.column_name_alias.size() ? ref.column_name_alias[i] : column.Name();
+			result += (i > 0 ? ", " : "") + reads[i] + " AS " + WriteIdentifier(name);
+			i++;
+		}
+		if (reads_rowid) {
+			result += ", \"rowid\" AS \"rowid\"";
+		}
 	}
-	if (!all_columns_referenced && referenced_columns.count("rowid") > 0 && !table->ColumnExists(Identifier("rowid"))) {
-		// the row id of the table (which is not part of a star expansion)
-		result += ", \"rowid\" AS \"rowid\"";
+	result += " FROM " + table_name;
+	if (!condition.empty()) {
+		// the filters refer to the table by the name it is bound to
+		result += (ref.alias.empty() ? "" : " AS " + binding) + " WHERE " + condition;
 	}
-	return result + " FROM " + table_name + ") AS " + binding;
+	return result + ") AS " + binding;
+}
+
+//! Whether a table is one of the joined tables that a condition on them can refer to
+static bool SQLiteJoinsTable(const TableRef &tables, const TableRef &ref) {
+	if (&tables == &ref) {
+		return true;
+	}
+	if (tables.type != TableReferenceType::JOIN) {
+		return false;
+	}
+	// a SEMI / ANTI join hides its right side
+	auto &join = tables.Cast<JoinRef>();
+	return SQLiteJoinsTable(*join.left, ref) ||
+	       (join.type != JoinType::SEMI && join.type != JoinType::ANTI && SQLiteJoinsTable(*join.right, ref));
+}
+
+bool SQLiteSQLWriter::IsOnlyTableWithColumn(const BaseTableRef &ref, const Identifier &name) {
+	vector<reference<const BaseTableRef>> tables;
+	bool only_base_tables = !table_scopes.empty();
+	if (only_base_tables) {
+		for (auto &table_ref : table_scopes.back()) {
+			if (table_ref.get()) {
+				CollectScopeTables(*table_ref.get(), tables, only_base_tables);
+			}
+		}
+	}
+	bool found = false;
+	for (auto &base : tables) {
+		auto table = LookupTable(base.get());
+		if (!table || !base.get().column_name_alias.empty()) {
+			only_base_tables = false;
+		} else if (table->ColumnExists(name)) {
+			// DuckDB raises an error for a column that more than one table has
+			if (found || &base.get() != &ref) {
+				return false;
+			}
+			found = true;
+		}
+	}
+	return only_base_tables && found;
+}
+
+optional_ptr<const ColumnDefinition> SQLiteSQLWriter::GetScanFilterColumn(const ParsedExpression &expr,
+                                                                          const BaseTableRef &ref,
+                                                                          const SQLiteTableEntry &table) {
+	vector<reference<const ParsedExpression>> operands;
+	switch (expr.GetExpressionType()) {
+	case ExpressionType::CONJUNCTION_OR: {
+		// filters on one column
+		optional_ptr<const ColumnDefinition> filtered;
+		for (auto &child : expr.Cast<ConjunctionExpression>().GetChildren()) {
+			auto child_column = GetScanFilterColumn(*child, ref, table);
+			if (!child_column || (filtered && filtered != child_column)) {
+				return nullptr;
+			}
+			filtered = child_column;
+		}
+		return filtered;
+	}
+	case ExpressionType::COMPARE_EQUAL:
+	case ExpressionType::COMPARE_NOTEQUAL:
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO: {
+		auto &comparison = expr.Cast<ComparisonExpression>();
+		operands = {comparison.Left(), comparison.Right()};
+		break;
+	}
+	case ExpressionType::COMPARE_IN:
+		for (auto &child : expr.Cast<OperatorExpression>().GetChildren()) {
+			operands.push_back(*child);
+		}
+		break;
+	default:
+		return nullptr;
+	}
+	// one column of the table, which SQLite compares the way DuckDB does, and constants of its type
+	optional_ptr<const ColumnDefinition> column;
+	vector<LogicalType> constant_types;
+	for (auto &operand : operands) {
+		Value value;
+		if (operand.get().GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &names = operand.get().Cast<ColumnRefExpression>().ColumnNames();
+			if (column || !table.ColumnExists(names.back())) {
+				return nullptr;
+			}
+			auto &binding = ref.alias.empty() ? ref.Table() : ref.alias;
+			if (names.size() >= 2 ? names[names.size() - 2] != binding : !IsOnlyTableWithColumn(ref, names.back())) {
+				return nullptr;
+			}
+			column = &table.GetColumn(names.back());
+		} else if (SQLiteCapabilities::TryGetConstantValue(operand.get(), value)) {
+			constant_types.push_back(value.type());
+		} else {
+			return nullptr;
+		}
+	}
+	if (!column) {
+		return nullptr;
+	}
+	auto &type = column->Type();
+	if ((type.id() != LogicalTypeId::BIGINT && type.id() != LogicalTypeId::VARCHAR) ||
+	    !SQLiteColumnRead(table, *column, string()).empty()) {
+		return nullptr;
+	}
+	for (auto &constant_type : constant_types) {
+		LogicalType compared_type;
+		if (!BoundComparisonExpression::TryBindComparison(context, type, constant_type, compared_type,
+		                                                  ExpressionType::COMPARE_EQUAL) ||
+		    compared_type != type) {
+			return nullptr;
+		}
+	}
+	return column;
+}
+
+vector<string> SQLiteSQLWriter::WriteScanFilters(const BaseTableRef &ref, const SQLiteTableEntry &table) {
+	vector<string> result;
+	if (!ref.column_name_alias.empty()) {
+		// the filters refer to the columns by other names
+		return result;
+	}
+	for (auto &source : filter_sources) {
+		if (!SQLiteJoinsTable(source.tables, ref)) {
+			continue;
+		}
+		for (auto &conjunct : SQLiteGetConjuncts(source.condition)) {
+			if (GetScanFilterColumn(conjunct.get(), ref, table)) {
+				result.push_back(WriteExpression(conjunct.get()));
+			}
+		}
+	}
+	return result;
+}
+
+string SQLiteSQLWriter::WriteFromClause(const TableRef &from, optional_ptr<const ParsedExpression> condition,
+                                        optional_ptr<const SelectNode> select) {
+	if (condition) {
+		filter_sources.push_back({*condition, from});
+	}
+	auto outer_from_select = from_select;
+	from_select = select;
+	auto result = WriteTableRef(from);
+	from_select = outer_from_select;
+	if (condition) {
+		filter_sources.pop_back();
+	}
+	return result;
 }
 
 string SQLiteSQLWriter::WriteTableRef(const TableRef &ref) {
@@ -3618,7 +3823,16 @@ string SQLiteSQLWriter::WriteTableRef(const TableRef &ref) {
 			          ")) AS " + WriteIdentifier(binding_name);
 			return result;
 		}
+		// the condition of a join is one that the rows of a side which the join does not preserve must meet
+		bool filters_left = join.condition && (join.type == JoinType::INNER || join.type == JoinType::RIGHT);
+		bool filters_right = join.condition && (join.type == JoinType::INNER || join.type == JoinType::LEFT);
+		if (filters_left) {
+			filter_sources.push_back({*join.condition, *join.left});
+		}
 		string result = "(" + WriteTableRef(*join.left) + " ";
+		if (filters_left) {
+			filter_sources.pop_back();
+		}
 		if (join.ref_type == JoinRefType::CROSS) {
 			// a CROSS JOIN determines the join order in SQLite - an inner join without a condition does not
 			result += "JOIN ";
@@ -3644,7 +3858,18 @@ string SQLiteSQLWriter::WriteTableRef(const TableRef &ref) {
 				                        "SupportsPushdown");
 			}
 		}
-		result += WriteTableRef(*join.right);
+		if (filters_right) {
+			filter_sources.push_back({*join.condition, *join.right});
+		}
+		if (join.right->type == TableReferenceType::BASE_TABLE) {
+			auto flattened = SQLiteCapabilities::FlattensRightOperand(join, from_select.get());
+			result += WriteBaseTableRef(join.right->Cast<BaseTableRef>(), flattened);
+		} else {
+			result += WriteTableRef(*join.right);
+		}
+		if (filters_right) {
+			filter_sources.pop_back();
+		}
 		if (join.condition) {
 			result += " ON " + WriteCondition(*join.condition);
 		} else if (!join.using_columns.empty()) {
@@ -4273,7 +4498,7 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 		}
 	}
 	if (node.from_table && node.from_table->type != TableReferenceType::EMPTY_FROM) {
-		result += " FROM " + WriteTableRef(*node.from_table);
+		result += " FROM " + WriteFromClause(*node.from_table, node.where_clause.get(), &node);
 	}
 	if (node.where_clause) {
 		result += " WHERE " + WriteCondition(*node.where_clause);
@@ -4565,24 +4790,34 @@ static string SQLiteWriteTarget(SQLiteTableEntry &table, const Identifier &alias
 	return result;
 }
 
-string SQLiteSQLWriter::WriteDMLCondition(const string &condition) {
-	// the table scan raises an error for a value whose storage class does not match the type of its column (among
-	// the rows that match the filters it pushes down) - the columns the statement reads are checked like that, after
-	// the condition of the statement (which SQLite can still use to look up the rows)
-	string result;
-	for (auto &column : dml_target->GetColumns().Logical()) {
+vector<string> SQLiteSQLWriter::WriteStorageChecks(const SQLiteTableEntry &table, const string &qualifier,
+                                                   const std::function<bool(const ColumnDefinition &)> &is_read) {
+	vector<string> result;
+	if (table.all_varchar) {
+		return result;
+	}
+	for (auto &column : table.GetColumns().Logical()) {
 		auto &name = column.Name().GetIdentifierName();
 		auto type_id = column.Type().id();
-		if (dml_target->all_varchar || dml_read_columns.count(name) == 0 ||
-		    (type_id != LogicalTypeId::BIGINT && type_id != LogicalTypeId::DOUBLE &&
-		     type_id != LogicalTypeId::VARCHAR)) {
+		if (!is_read(column) || (type_id != LogicalTypeId::BIGINT && type_id != LogicalTypeId::DOUBLE &&
+		                         type_id != LogicalTypeId::VARCHAR)) {
 			continue;
 		}
 		RequireExtensionFunctions("checking the values of a column");
-		auto column_ref = WriteIdentifier(dml_bindings[0]) + "." + WriteIdentifier(column.Name());
-		result += (result.empty() ? "" : " AND ") + string("duckdb_check_type(") + column_ref + ", '" +
-		          column.Type().ToString() + "', " + WriteConstant(Value(name)) + ")";
+		result.push_back("duckdb_check_type(" + qualifier + WriteIdentifier(column.Name()) + ", '" +
+		                 column.Type().ToString() + "', " + WriteConstant(Value(name)) + ")");
 	}
+	return result;
+}
+
+string SQLiteSQLWriter::WriteDMLCondition(const string &condition) {
+	// the columns that the statement reads of its target are checked like the table scan checks them, after the
+	// condition of the statement, which SQLite can still use to look up the rows
+	auto checks =
+	    WriteStorageChecks(*dml_target, WriteIdentifier(dml_bindings[0]) + ".", [&](const ColumnDefinition &column) {
+		    return dml_read_columns.count(column.Name().GetIdentifierName()) > 0;
+	    });
+	auto result = SQLiteJoinConditions(checks);
 	if (condition.empty()) {
 		return result.empty() ? string() : " WHERE " + result;
 	}
@@ -4605,7 +4840,7 @@ string SQLiteSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 	result += "UPDATE " + SQLiteWriteTarget(table, node.table->alias);
 	result += " SET " + WriteSetClause(*node.set_info, table);
 	if (node.from_table) {
-		result += " FROM " + WriteTableRef(*node.from_table);
+		result += " FROM " + WriteFromClause(*node.from_table, node.set_info->condition.get());
 	}
 	string condition;
 	if (node.set_info->condition) {
@@ -4643,7 +4878,7 @@ string SQLiteSQLWriter::WriteDeleteNode(const DeleteQueryNode &node) {
 		}
 		condition = "EXISTS (SELECT 1 FROM ";
 		for (idx_t i = 0; i < node.using_clauses.size(); i++) {
-			condition += (i > 0 ? ", " : "") + WriteTableRef(*node.using_clauses[i]);
+			condition += (i > 0 ? ", " : "") + WriteFromClause(*node.using_clauses[i], node.condition.get());
 		}
 		if (node.condition) {
 			condition += " WHERE " + WriteCondition(*node.condition);

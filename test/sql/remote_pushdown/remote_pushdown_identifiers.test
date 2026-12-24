@@ -104,7 +104,7 @@ endloop
 query II
 EXPLAIN SELECT "Weird ""Col""", "select" FROM s."My Table" ORDER BY 1
 ----
-physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT "Weird ""Col""", "select" FROM "My Table" ORDER BY 1 ASC NULLS LAST.*
+physical_plan	<REGEX>:(?s).*Sqlite Query.*SELECT "Weird ""Col""", "select" FROM \(SELECT \* FROM "My Table" WHERE duckdb_check_type\("Weird ""Col""", 'BIGINT', 'Weird "Col"'\) AND duckdb_check_type\("select", 'VARCHAR', 'select'\)\) AS "My Table" ORDER BY 1 ASC NULLS LAST.*
 
 # the result columns are named the way DuckDB names them
 query I

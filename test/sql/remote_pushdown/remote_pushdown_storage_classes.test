@@ -1,0 +1,722 @@
+# name: test/sql/remote_pushdown/remote_pushdown_storage_classes.test
+# description: A pushed down statement raises the error of the table scan for a value whose storage class does not match the type of its column
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_storage_classes_l.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_storage_classes_s.db' AS s (TYPE SQLITE)
+
+foreach db l s
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE mixed(k INTEGER, i INTEGER, d DOUBLE, s TEXT, n NUMERIC, st STRING)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO mixed VALUES (1, 9e999, 9e999, ''a'', 1, ''a''), (2, -9e999, 2.5, ''b'', 2.5, ''b''), (3, 7, ''x'', ''c'', ''abc'', 42), (4, ''n/a'', 1.5, x''41'', 4, ''d''), (5, 2.5, 1, ''e'', 5, ''e''), (6, 6, 6.5, ''f'', 6, ''f'')')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE other(k INTEGER PRIMARY KEY, j INTEGER)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO other VALUES (1, 10), (2, 20), (3, ''z''), (6, 60)')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE target(k INTEGER, v INTEGER)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO target VALUES (2, 0), (3, 0)')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE indexed(k INTEGER PRIMARY KEY, j INTEGER, i INTEGER)')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE INDEX indexed_j ON indexed(j)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO indexed VALUES (1, 10, 1), (2, 20, ''x''), (3, 30, 3), (4, 9007199254740992, 4)')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE TABLE zero(k INTEGER, i INTEGER)')
+
+statement ok
+FROM sqlite_query({db}, 'INSERT INTO zero VALUES (1, 0.0 * -1), (2, 0), (3, 5)')
+
+# a real in an INTEGER column, in expressions, an aggregate and a filter
+statement error
+SELECT k, i / i, i - i, i * 0 FROM {db}.mixed WHERE k <= 2 ORDER BY k
+----
+column was declared as integer, found "Inf" of type "float" instead
+
+statement error
+SELECT sum(i) IS NULL, count(i / i) FROM {db}.mixed WHERE k <= 2
+----
+column was declared as integer, found "Inf" of type "float" instead
+
+statement error
+SELECT count(*) FROM {db}.mixed WHERE k <= 2 AND (i / i) IS NULL
+----
+column was declared as integer, found "Inf" of type "float" instead
+
+statement error
+SELECT count(*) FROM {db}.mixed WHERE k <= 2 AND i / i = 1
+----
+column was declared as integer, found "Inf" of type "float" instead
+
+statement error
+SELECT k, i FROM {db}.mixed WHERE k = 5 ORDER BY k
+----
+column was declared as integer, found "2.5" of type "float" instead
+
+# a text in a DOUBLE column and in a NUMERIC column
+statement error
+SELECT k, d + 1, d * 2 FROM {db}.mixed WHERE k = 3 ORDER BY k
+----
+expected float or integer, found "x" of type "text" instead
+
+statement error
+SELECT count(*) FROM {db}.mixed WHERE k = 3 AND d + 1 = 1
+----
+expected float or integer, found "x" of type "text" instead
+
+statement error
+SELECT k, n + 1 FROM {db}.mixed WHERE k = 3 ORDER BY k
+----
+expected float or integer, found "abc" of type "text" instead
+
+# a blob in a TEXT column and an integer in a STRING column
+statement error
+SELECT k, s || 'x' FROM {db}.mixed WHERE k = 4 ORDER BY k
+----
+column was declared as text, found "A" of type "blob" instead
+
+statement error
+SELECT k, st || 'x' FROM {db}.mixed WHERE k = 3 ORDER BY k
+----
+column was declared as text, found "42" of type "integer" instead
+
+# a filter on the column itself reads the rows that SQLite returns for it
+statement error
+SELECT count(*) FROM {db}.mixed WHERE i > 5
+----
+column was declared as integer, found "Inf" of type "float" instead
+
+query I
+SELECT count(*) FROM {db}.mixed WHERE i = 7
+----
+1
+
+# a comparison with NULL, which no row meets
+query II
+SELECT k, i + 1 FROM {db}.mixed WHERE i = NULL
+----
+
+query II
+SELECT k, i + 1 FROM {db}.mixed WHERE i = 7 OR i = NULL
+----
+3	8
+
+# a filter on a DOUBLE column is not one that the scan evaluates in SQLite
+statement error
+SELECT k, i + 1 FROM {db}.mixed WHERE d = 100.5
+----
+column was declared as integer, found "Inf" of type "float" instead
+
+# the rows and the columns that are not read are not checked
+query II
+SELECT k, i + 1 FROM {db}.mixed WHERE k = 6 ORDER BY k
+----
+6	7
+
+query II
+SELECT k, i + 1 FROM {db}.mixed WHERE s = 'f' AND i + 1 > 0
+----
+6	7
+
+query IR
+SELECT k, d * 2 FROM {db}.mixed WHERE k IN (2, 6) ORDER BY k
+----
+2	5.0
+6	13.0
+
+query IT
+SELECT k, s || 'x' FROM {db}.mixed WHERE k < 4 ORDER BY k
+----
+1	ax
+2	bx
+3	cx
+
+query II
+SELECT count(*), max(k) FROM {db}.mixed
+----
+6	6
+
+# a disjunction, for which SQLite can look the rows of every disjunct up through an index
+statement error
+SELECT count(*) FROM {db}.other WHERE (k = 3 AND j + 1 > 100) OR k = 6
+----
+column was declared as integer, found "z" of type "text" instead
+
+statement error
+SELECT count(*) FROM {db}.indexed WHERE (k = 2 OR j = 30) AND i < k + 100
+----
+column was declared as integer, found "x" of type "text" instead
+
+query II
+SELECT k, j + 1 FROM {db}.other WHERE k = 1 OR k = 2 ORDER BY 1
+----
+1	11
+2	21
+
+query II
+SELECT k, j + 1 FROM {db}.other WHERE k < 2 OR k > 5 ORDER BY 1
+----
+1	11
+6	61
+
+# a disjunction over two columns, which the scan does not evaluate in SQLite
+query II
+SELECT k, j + 1 FROM {db}.indexed WHERE k = 1 OR j = 20 ORDER BY 1
+----
+1	11
+2	21
+
+statement error
+SELECT k, i + 1 FROM {db}.mixed WHERE k = 6 OR s = 'f'
+----
+column was declared as integer, found "Inf" of type "float" instead
+
+# a disjunction whose constants have different types, as one type the first would match 9007199254740992
+query II
+SELECT k, j + 1 FROM {db}.indexed WHERE j = 9007199254740993 OR j = 0.5::DOUBLE
+----
+
+# a constant that the column is compared with, which SQLite would check in place of the values of the column
+statement error
+SELECT k, i + 1 FROM {db}.zero WHERE i = 0 ORDER BY k
+----
+column was declared as integer, found "0.0" of type "float" instead
+
+query II
+SELECT k, i + 1 FROM {db}.zero WHERE i = 5
+----
+3	6
+
+query I
+SELECT count(*) FROM {db}.target WHERE k = 1.5::DOUBLE
+----
+0
+
+query I
+SELECT count(*) FROM {db}.target WHERE k = '-0.0'::DOUBLE AND v + 1 > 0
+----
+0
+
+query II
+SELECT count(*), sum(v) FROM {db}.target WHERE k IN (2.0::DOUBLE)
+----
+1	0
+
+query I
+SELECT count(*) FROM {db}.target WHERE CAST(k AS BIGINT) = 1.5::DOUBLE
+----
+0
+
+query I
+SELECT count(*) FROM {db}.target t JOIN (SELECT 1.5::DOUBLE AS x FROM {db}.other WHERE k = 1) q ON t.k = q.x
+----
+0
+
+query I
+SELECT count(*) FROM {db}.target t JOIN (SELECT 1.5::DOUBLE AS k FROM {db}.other WHERE k = 1) q USING (k)
+----
+0
+
+query I
+SELECT count(*) FROM {db}.target WHERE k = 2 AND v = k + 0.5::DOUBLE
+----
+0
+
+query I
+SELECT count(*) FROM {db}.target t JOIN (SELECT 2.0::DOUBLE AS x FROM {db}.other WHERE k = 1) q ON t.k = q.x
+----
+1
+
+query I
+SELECT count(*) FROM {db}.target t JOIN (SELECT k + 0.5::DOUBLE AS x FROM {db}.other WHERE k = 1) q ON t.v = q.x
+----
+0
+
+# a join, with a condition that computes on the value
+statement error
+SELECT m.k, o.j + 1 FROM {db}.mixed m JOIN {db}.other o ON m.k = o.k WHERE m.k = 3 ORDER BY 1
+----
+column was declared as integer, found "z" of type "text" instead
+
+statement error
+SELECT m.k, o.j FROM {db}.mixed m LEFT JOIN {db}.other o ON m.k = o.k AND o.j + 1 > 5 WHERE m.k = 3 ORDER BY 1
+----
+column was declared as integer, found "z" of type "text" instead
+
+query II
+SELECT m.k, o.j + 1 FROM {db}.mixed m JOIN {db}.other o ON m.k = o.k WHERE o.k IN (1, 2) ORDER BY 1
+----
+1	11
+2	21
+
+query II
+SELECT m.k, m.i + o.k FROM {db}.mixed m JOIN {db}.other o ON m.k = o.k WHERE m.s = 'f'
+----
+6	12
+
+# a filter in the condition of a join, and columns without the name of their table
+query II
+SELECT m.k, i + j FROM {db}.mixed m JOIN {db}.other o ON m.k = o.k AND j = 60 WHERE s = 'f'
+----
+6	66
+
+query II
+SELECT m.k, o.j + 1 FROM {db}.mixed m LEFT JOIN {db}.other o ON m.k = o.k AND o.j <> 0 AND o.k <> 3 WHERE m.k IN (2, 3) ORDER BY 1
+----
+2	21
+3	NULL
+
+query III
+SELECT m.k, m.i, o.j FROM {db}.mixed m JOIN {db}.other o ON m.k = o.k AND m.s = 'f'
+----
+6	6	60
+
+query II
+SELECT m.k, o.j FROM {db}.mixed m JOIN {db}.other o ON m.k = o.k AND o.j < 100 WHERE m.k = 3
+----
+
+# a filter in the condition of a LEFT JOIN on its left table does not remove rows
+query II
+SELECT m.k, o.j FROM {db}.mixed m LEFT JOIN {db}.other o ON m.k = o.k AND m.k = 2 WHERE m.k <> 3 ORDER BY 1
+----
+1	NULL
+2	20
+4	NULL
+5	NULL
+6	NULL
+
+# a filter on a table of a LEFT JOIN
+query III
+SELECT m.k, m.i, o.j FROM {db}.mixed m LEFT JOIN {db}.other o ON m.k = o.k WHERE m.s = 'f'
+----
+6	6	60
+
+query II
+SELECT m.k, o.j FROM {db}.mixed m LEFT JOIN {db}.other o ON m.k = o.k WHERE o.j = 20
+----
+2	20
+
+# SQLite turns this LEFT JOIN into an inner join
+statement error
+SELECT m.k FROM {db}.mixed m LEFT JOIN {db}.other o ON m.k = o.k WHERE o.k > 0 AND o.j / o.j = 1
+----
+column was declared as integer, found "z" of type "text" instead
+
+# a SEMI JOIN and an ANTI JOIN hide their right table, whose name another table can have
+query I
+SELECT t.k FROM ({db}.target t SEMI JOIN {db}.other x ON t.k = x.k) CROSS JOIN {db}.other x WHERE x.k = 1 ORDER BY 1
+----
+2
+3
+
+query I
+SELECT t.k FROM ({db}.target t ANTI JOIN {db}.other x ON t.k = x.k) CROSS JOIN {db}.other x WHERE x.k = 1
+----
+
+# the columns of a NATURAL join
+statement error
+SELECT count(*) FROM {db}.other a NATURAL JOIN {db}.other b
+----
+column was declared as integer, found "z" of type "text" instead
+
+# the columns of a USING join in a set operation and in a recursive CTE
+statement error
+SELECT 1 FROM {db}.other a JOIN {db}.other b USING (j) UNION ALL SELECT 2
+----
+column was declared as integer, found "z" of type "text" instead
+
+statement error
+WITH RECURSIVE r(n) AS (SELECT count(*) FROM {db}.other a JOIN {db}.other b USING (j) UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT max(n) FROM r
+----
+column was declared as integer, found "z" of type "text" instead
+
+# a LEFT JOIN of a SELECT DISTINCT
+statement error
+SELECT DISTINCT m.k, o.j FROM {db}.mixed m LEFT JOIN {db}.other o ON m.k = o.k AND o.j + 1 > 5 WHERE m.k = 3
+----
+column was declared as integer, found "z" of type "text" instead
+
+statement error
+SELECT DISTINCT k, o.j + 1 FROM {db}.mixed m LEFT JOIN {db}.other o USING (k) WHERE k = 3
+----
+column was declared as integer, found "z" of type "text" instead
+
+query II
+SELECT DISTINCT m.k, o.j + 1 FROM {db}.mixed m LEFT JOIN {db}.other o ON m.k = o.k AND o.j + 1 > 5 WHERE m.k IN (2, 4) ORDER BY 1
+----
+2	21
+4	NULL
+
+# a RIGHT JOIN and a FULL JOIN
+statement error
+SELECT m.k, o.j + 1 FROM {db}.mixed m RIGHT JOIN {db}.other o ON m.k = o.k AND o.j + 1 > 5
+----
+column was declared as integer, found "z" of type "text" instead
+
+statement error
+SELECT m.k, o.j + 1 FROM {db}.mixed m FULL JOIN {db}.other o ON m.k = o.k AND o.j + 1 > 5
+----
+column was declared as integer, found "z" of type "text" instead
+
+statement error
+SELECT q.k, o.j + 1 FROM {db}.other o RIGHT JOIN (SELECT k FROM {db}.mixed) q ON o.k = q.k
+----
+column was declared as integer, found "z" of type "text" instead
+
+query II
+SELECT q.k, o.j + 1 FROM {db}.other o RIGHT JOIN (SELECT k FROM {db}.mixed WHERE k <> 3) q ON o.k = q.k AND o.k <> 3 ORDER BY 1
+----
+1	11
+2	21
+4	NULL
+5	NULL
+6	61
+
+# a filter in the condition of a RIGHT JOIN on a table of its right operand does not remove rows
+query III
+SELECT t.k, o.k, x.k FROM {db}.target t RIGHT JOIN ({db}.other o JOIN {db}.target x ON o.k = x.k) ON t.k = o.k AND o.k = 2 ORDER BY o.k
+----
+2	2	2
+NULL	3	3
+
+# a subquery in the FROM clause, a CTE and a subquery in the WHERE clause
+statement error
+SELECT x FROM (SELECT k, i + 1 AS x FROM {db}.mixed WHERE k = 4) q
+----
+column was declared as integer, found "n/a" of type "text" instead
+
+statement error
+WITH c AS (SELECT k, d + 1 AS x FROM {db}.mixed WHERE k = 3) SELECT x FROM c
+----
+expected float or integer, found "x" of type "text" instead
+
+statement error
+SELECT count(*) FROM {db}.other WHERE k = 3 AND j + 1 IN (SELECT k FROM {db}.mixed WHERE k < 3)
+----
+column was declared as integer, found "z" of type "text" instead
+
+# a column that is read by the name that a column alias list gives it
+statement error
+SELECT y + 1 FROM {db}.other AS o(x, y)
+----
+column was declared as integer, found "z" of type "text" instead
+
+query II
+SELECT x, y + 1 FROM {db}.other AS o(x, y) WHERE x < 3 ORDER BY x
+----
+1	11
+2	21
+
+query II
+SELECT x.k + 1, x.v FROM {db}.target AS x(v, k) WHERE x.v = 2
+----
+1	2
+
+# the row id of a table
+query II
+SELECT rowid, k + 1 FROM {db}.target ORDER BY rowid
+----
+1	3
+2	4
+
+# a view of the SQLite database
+statement ok
+FROM sqlite_query({db}, 'CREATE VIEW mixed_view AS SELECT k, i + 1 AS x FROM mixed WHERE k = 4')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE VIEW checked_view AS SELECT k, i + 1 AS x FROM mixed WHERE k = 6')
+
+statement error
+SELECT x + 1 FROM {db}.mixed_view
+----
+column was declared as integer, found "n/a" of type "text" instead
+
+query I
+SELECT x + 1 FROM {db}.checked_view
+----
+8
+
+# a statement that writes what it reads
+statement error
+INSERT INTO {db}.target SELECT k, i + 1 FROM {db}.mixed WHERE k = 4
+----
+column was declared as integer, found "n/a" of type "text" instead
+
+statement error
+UPDATE {db}.target SET v = o.j + 1 FROM {db}.other o WHERE target.k = o.k AND o.k = 3
+----
+column was declared as integer, found "z" of type "text" instead
+
+statement error
+UPDATE {db}.target SET v = 1 WHERE k IN (SELECT k FROM {db}.mixed WHERE d + 1 = 1)
+----
+expected float or integer, found "x" of type "text" instead
+
+statement error
+DELETE FROM {db}.target WHERE k IN (SELECT k FROM {db}.mixed WHERE (i / i) IS NULL)
+----
+column was declared as integer, found "Inf" of type "float" instead
+
+statement ok
+UPDATE {db}.target SET v = o.j + 1 FROM {db}.other o WHERE target.k = o.k AND o.k = 2
+
+query II
+SELECT k, v FROM sqlite_query({db}, 'SELECT k, v FROM target ORDER BY k')
+----
+2	21
+3	0
+
+statement error
+CREATE TABLE {db}.copy AS SELECT k, i + 1 AS x FROM {db}.mixed WHERE k = 4
+----
+column was declared as integer, found "n/a" of type "text" instead
+
+statement error
+CREATE TABLE {db}.copy AS SELECT k, j FROM {db}.other
+----
+column was declared as integer, found "z" of type "text" instead
+
+# the rows that a filter on the table that is read excludes are not checked
+statement ok
+UPDATE {db}.target SET v = m.i FROM {db}.mixed m WHERE target.k + 3 = m.k AND m.s = 'f'
+
+query II
+SELECT k, v FROM sqlite_query({db}, 'SELECT k, v FROM target ORDER BY k')
+----
+2	21
+3	6
+
+statement ok
+DELETE FROM {db}.target USING {db}.mixed m WHERE target.v = m.k AND m.s = 'f'
+
+query II
+SELECT k, v FROM sqlite_query({db}, 'SELECT k, v FROM target ORDER BY k')
+----
+2	21
+
+# a CREATE TABLE AS whose query is not pushed down as it is written
+statement ok
+CREATE TABLE {db}.copy_right AS SELECT o.k, t.v FROM {db}.target t RIGHT JOIN {db}.other o ON t.k = o.k WHERE o.k < 3
+
+statement ok
+CREATE TABLE {db}.copy_distinct AS SELECT DISTINCT t.k, o.k AS other_k FROM {db}.target t LEFT JOIN {db}.other o ON t.k = o.k
+
+statement ok
+CREATE TABLE {db}.copy_rowid AS SELECT rowid AS row_id, * FROM {db}.target
+
+# a table with more columns than the depth that SQLite allows for an expression
+statement ok
+CREATE TABLE {db}.wide AS PIVOT (SELECT i, 1 AS v FROM range(1100) t(i)) ON i USING first(v)
+
+statement ok
+CREATE TABLE {db}.copy_wide AS SELECT * FROM {db}.wide
+
+query I
+SELECT count(*) FROM sqlite_query({db}, 'SELECT * FROM copy_wide')
+----
+1
+
+statement ok
+CREATE TABLE {db}.copy_wide_filter AS SELECT * FROM {db}.wide WHERE "0" = 1
+
+query I
+SELECT count(*) FROM sqlite_query({db}, 'SELECT * FROM copy_wide_filter')
+----
+1
+
+# as many filters as SQLite allows for the depth of an expression, beside the checks
+statement ok
+CREATE TABLE {db}.copy_wide_filters AS SELECT * FROM {db}.wide WHERE "0" <> 2 AND "0" <> 3 AND "0" <> 4 AND "0" <> 5 AND "0" <> 6 AND "0" <> 7 AND "0" <> 8 AND "0" <> 9 AND "0" <> 10 AND "0" <> 11 AND "0" <> 12 AND "0" <> 13 AND "0" <> 14 AND "0" <> 15 AND "0" <> 16 AND "0" <> 17 AND "0" <> 18 AND "0" <> 19 AND "0" <> 20 AND "0" <> 21 AND "0" <> 22 AND "0" <> 23 AND "0" <> 24 AND "0" <> 25 AND "0" <> 26 AND "0" <> 27 AND "0" <> 28 AND "0" <> 29 AND "0" <> 30 AND "0" <> 31 AND "0" <> 32 AND "0" <> 33 AND "0" <> 34 AND "0" <> 35 AND "0" <> 36 AND "0" <> 37 AND "0" <> 38 AND "0" <> 39 AND "0" <> 40 AND "0" <> 41 AND "0" <> 42 AND "0" <> 43 AND "0" <> 44 AND "0" <> 45 AND "0" <> 46 AND "0" <> 47 AND "0" <> 48 AND "0" <> 49 AND "0" <> 50 AND "0" <> 51 AND "0" <> 52 AND "0" <> 53 AND "0" <> 54 AND "0" <> 55 AND "0" <> 56 AND "0" <> 57 AND "0" <> 58 AND "0" <> 59 AND "0" <> 60 AND "0" <> 61 AND "0" <> 62 AND "0" <> 63 AND "0" <> 64 AND "0" <> 65 AND "0" <> 66 AND "0" <> 67 AND "0" <> 68 AND "0" <> 69 AND "0" <> 70 AND "0" <> 71 AND "0" <> 72 AND "0" <> 73 AND "0" <> 74 AND "0" <> 75 AND "0" <> 76 AND "0" <> 77 AND "0" <> 78 AND "0" <> 79 AND "0" <> 80 AND "0" <> 81 AND "0" <> 82 AND "0" <> 83 AND "0" <> 84 AND "0" <> 85 AND "0" <> 86 AND "0" <> 87 AND "0" <> 88 AND "0" <> 89 AND "0" <> 90 AND "0" <> 91 AND "0" <> 92 AND "0" <> 93 AND "0" <> 94 AND "0" <> 95 AND "0" <> 96 AND "0" <> 97 AND "0" <> 98 AND "0" <> 99 AND "0" <> 100 AND "0" <> 101 AND "0" <> 102 AND "0" <> 103 AND "0" <> 104 AND "0" <> 105 AND "0" <> 106 AND "0" <> 107 AND "0" <> 108 AND "0" <> 109 AND "0" <> 110 AND "0" <> 111 AND "0" <> 112 AND "0" <> 113 AND "0" <> 114 AND "0" <> 115 AND "0" <> 116 AND "0" <> 117 AND "0" <> 118 AND "0" <> 119 AND "0" <> 120 AND "0" <> 121 AND "0" <> 122 AND "0" <> 123 AND "0" <> 124 AND "0" <> 125 AND "0" <> 126 AND "0" <> 127 AND "0" <> 128 AND "0" <> 129 AND "0" <> 130 AND "0" <> 131 AND "0" <> 132 AND "0" <> 133 AND "0" <> 134 AND "0" <> 135 AND "0" <> 136 AND "0" <> 137 AND "0" <> 138 AND "0" <> 139 AND "0" <> 140 AND "0" <> 141 AND "0" <> 142 AND "0" <> 143 AND "0" <> 144 AND "0" <> 145 AND "0" <> 146 AND "0" <> 147 AND "0" <> 148 AND "0" <> 149 AND "0" <> 150 AND "0" <> 151 AND "0" <> 152 AND "0" <> 153 AND "0" <> 154 AND "0" <> 155 AND "0" <> 156 AND "0" <> 157 AND "0" <> 158 AND "0" <> 159 AND "0" <> 160 AND "0" <> 161 AND "0" <> 162 AND "0" <> 163 AND "0" <> 164 AND "0" <> 165 AND "0" <> 166 AND "0" <> 167 AND "0" <> 168 AND "0" <> 169 AND "0" <> 170 AND "0" <> 171 AND "0" <> 172 AND "0" <> 173 AND "0" <> 174 AND "0" <> 175 AND "0" <> 176 AND "0" <> 177 AND "0" <> 178 AND "0" <> 179 AND "0" <> 180 AND "0" <> 181 AND "0" <> 182 AND "0" <> 183 AND "0" <> 184 AND "0" <> 185 AND "0" <> 186 AND "0" <> 187 AND "0" <> 188 AND "0" <> 189 AND "0" <> 190 AND "0" <> 191 AND "0" <> 192 AND "0" <> 193 AND "0" <> 194 AND "0" <> 195 AND "0" <> 196 AND "0" <> 197 AND "0" <> 198 AND "0" <> 199 AND "0" <> 200 AND "0" <> 201 AND "0" <> 202 AND "0" <> 203 AND "0" <> 204 AND "0" <> 205 AND "0" <> 206 AND "0" <> 207 AND "0" <> 208 AND "0" <> 209 AND "0" <> 210 AND "0" <> 211 AND "0" <> 212 AND "0" <> 213 AND "0" <> 214 AND "0" <> 215 AND "0" <> 216 AND "0" <> 217 AND "0" <> 218 AND "0" <> 219 AND "0" <> 220 AND "0" <> 221 AND "0" <> 222 AND "0" <> 223 AND "0" <> 224 AND "0" <> 225 AND "0" <> 226 AND "0" <> 227 AND "0" <> 228 AND "0" <> 229 AND "0" <> 230 AND "0" <> 231 AND "0" <> 232 AND "0" <> 233 AND "0" <> 234 AND "0" <> 235 AND "0" <> 236 AND "0" <> 237 AND "0" <> 238 AND "0" <> 239 AND "0" <> 240 AND "0" <> 241 AND "0" <> 242 AND "0" <> 243 AND "0" <> 244 AND "0" <> 245 AND "0" <> 246 AND "0" <> 247 AND "0" <> 248 AND "0" <> 249 AND "0" <> 250 AND "0" <> 251 AND "0" <> 252 AND "0" <> 253 AND "0" <> 254 AND "0" <> 255 AND "0" <> 256 AND "0" <> 257 AND "0" <> 258 AND "0" <> 259 AND "0" <> 260 AND "0" <> 261 AND "0" <> 262 AND "0" <> 263 AND "0" <> 264 AND "0" <> 265 AND "0" <> 266 AND "0" <> 267 AND "0" <> 268 AND "0" <> 269 AND "0" <> 270 AND "0" <> 271 AND "0" <> 272 AND "0" <> 273 AND "0" <> 274 AND "0" <> 275 AND "0" <> 276 AND "0" <> 277 AND "0" <> 278 AND "0" <> 279 AND "0" <> 280 AND "0" <> 281 AND "0" <> 282 AND "0" <> 283 AND "0" <> 284 AND "0" <> 285 AND "0" <> 286 AND "0" <> 287 AND "0" <> 288 AND "0" <> 289 AND "0" <> 290 AND "0" <> 291 AND "0" <> 292 AND "0" <> 293 AND "0" <> 294 AND "0" <> 295 AND "0" <> 296 AND "0" <> 297 AND "0" <> 298 AND "0" <> 299 AND "0" <> 300 AND "0" <> 301 AND "0" <> 302 AND "0" <> 303 AND "0" <> 304 AND "0" <> 305 AND "0" <> 306 AND "0" <> 307 AND "0" <> 308 AND "0" <> 309 AND "0" <> 310 AND "0" <> 311 AND "0" <> 312 AND "0" <> 313 AND "0" <> 314 AND "0" <> 315 AND "0" <> 316 AND "0" <> 317 AND "0" <> 318 AND "0" <> 319 AND "0" <> 320 AND "0" <> 321 AND "0" <> 322 AND "0" <> 323 AND "0" <> 324 AND "0" <> 325 AND "0" <> 326 AND "0" <> 327 AND "0" <> 328 AND "0" <> 329 AND "0" <> 330 AND "0" <> 331 AND "0" <> 332 AND "0" <> 333 AND "0" <> 334 AND "0" <> 335 AND "0" <> 336 AND "0" <> 337 AND "0" <> 338 AND "0" <> 339 AND "0" <> 340 AND "0" <> 341 AND "0" <> 342 AND "0" <> 343 AND "0" <> 344 AND "0" <> 345 AND "0" <> 346 AND "0" <> 347 AND "0" <> 348 AND "0" <> 349 AND "0" <> 350 AND "0" <> 351 AND "0" <> 352 AND "0" <> 353 AND "0" <> 354 AND "0" <> 355 AND "0" <> 356 AND "0" <> 357 AND "0" <> 358 AND "0" <> 359 AND "0" <> 360 AND "0" <> 361 AND "0" <> 362 AND "0" <> 363 AND "0" <> 364 AND "0" <> 365 AND "0" <> 366 AND "0" <> 367 AND "0" <> 368 AND "0" <> 369 AND "0" <> 370 AND "0" <> 371 AND "0" <> 372 AND "0" <> 373 AND "0" <> 374 AND "0" <> 375 AND "0" <> 376 AND "0" <> 377 AND "0" <> 378 AND "0" <> 379 AND "0" <> 380 AND "0" <> 381 AND "0" <> 382 AND "0" <> 383 AND "0" <> 384 AND "0" <> 385 AND "0" <> 386 AND "0" <> 387 AND "0" <> 388 AND "0" <> 389 AND "0" <> 390 AND "0" <> 391 AND "0" <> 392 AND "0" <> 393 AND "0" <> 394 AND "0" <> 395 AND "0" <> 396 AND "0" <> 397 AND "0" <> 398 AND "0" <> 399 AND "0" <> 400 AND "0" <> 401 AND "0" <> 402 AND "0" <> 403 AND "0" <> 404 AND "0" <> 405 AND "0" <> 406 AND "0" <> 407 AND "0" <> 408 AND "0" <> 409 AND "0" <> 410 AND "0" <> 411 AND "0" <> 412 AND "0" <> 413 AND "0" <> 414 AND "0" <> 415 AND "0" <> 416 AND "0" <> 417 AND "0" <> 418 AND "0" <> 419 AND "0" <> 420 AND "0" <> 421 AND "0" <> 422 AND "0" <> 423 AND "0" <> 424 AND "0" <> 425 AND "0" <> 426 AND "0" <> 427 AND "0" <> 428 AND "0" <> 429 AND "0" <> 430 AND "0" <> 431 AND "0" <> 432 AND "0" <> 433 AND "0" <> 434 AND "0" <> 435 AND "0" <> 436 AND "0" <> 437 AND "0" <> 438 AND "0" <> 439 AND "0" <> 440 AND "0" <> 441 AND "0" <> 442 AND "0" <> 443 AND "0" <> 444 AND "0" <> 445 AND "0" <> 446 AND "0" <> 447 AND "0" <> 448 AND "0" <> 449 AND "0" <> 450 AND "0" <> 451 AND "0" <> 452 AND "0" <> 453 AND "0" <> 454 AND "0" <> 455 AND "0" <> 456 AND "0" <> 457 AND "0" <> 458 AND "0" <> 459 AND "0" <> 460 AND "0" <> 461 AND "0" <> 462 AND "0" <> 463 AND "0" <> 464 AND "0" <> 465 AND "0" <> 466 AND "0" <> 467 AND "0" <> 468 AND "0" <> 469 AND "0" <> 470 AND "0" <> 471 AND "0" <> 472 AND "0" <> 473 AND "0" <> 474 AND "0" <> 475 AND "0" <> 476 AND "0" <> 477 AND "0" <> 478 AND "0" <> 479 AND "0" <> 480 AND "0" <> 481 AND "0" <> 482 AND "0" <> 483 AND "0" <> 484 AND "0" <> 485 AND "0" <> 486 AND "0" <> 487 AND "0" <> 488 AND "0" <> 489 AND "0" <> 490 AND "0" <> 491 AND "0" <> 492 AND "0" <> 493 AND "0" <> 494 AND "0" <> 495 AND "0" <> 496 AND "0" <> 497 AND "0" <> 498 AND "0" <> 499 AND "0" <> 500 AND "0" <> 501 AND "0" <> 502 AND "0" <> 503 AND "0" <> 504 AND "0" <> 505 AND "0" <> 506 AND "0" <> 507 AND "0" <> 508 AND "0" <> 509 AND "0" <> 510 AND "0" <> 511 AND "0" <> 512 AND "0" <> 513 AND "0" <> 514 AND "0" <> 515 AND "0" <> 516 AND "0" <> 517 AND "0" <> 518 AND "0" <> 519 AND "0" <> 520 AND "0" <> 521 AND "0" <> 522 AND "0" <> 523 AND "0" <> 524 AND "0" <> 525 AND "0" <> 526 AND "0" <> 527 AND "0" <> 528 AND "0" <> 529 AND "0" <> 530 AND "0" <> 531 AND "0" <> 532 AND "0" <> 533 AND "0" <> 534 AND "0" <> 535 AND "0" <> 536 AND "0" <> 537 AND "0" <> 538 AND "0" <> 539 AND "0" <> 540 AND "0" <> 541 AND "0" <> 542 AND "0" <> 543 AND "0" <> 544 AND "0" <> 545 AND "0" <> 546 AND "0" <> 547 AND "0" <> 548 AND "0" <> 549 AND "0" <> 550 AND "0" <> 551 AND "0" <> 552 AND "0" <> 553 AND "0" <> 554 AND "0" <> 555 AND "0" <> 556 AND "0" <> 557 AND "0" <> 558 AND "0" <> 559 AND "0" <> 560 AND "0" <> 561 AND "0" <> 562 AND "0" <> 563 AND "0" <> 564 AND "0" <> 565 AND "0" <> 566 AND "0" <> 567 AND "0" <> 568 AND "0" <> 569 AND "0" <> 570 AND "0" <> 571 AND "0" <> 572 AND "0" <> 573 AND "0" <> 574 AND "0" <> 575 AND "0" <> 576 AND "0" <> 577 AND "0" <> 578 AND "0" <> 579 AND "0" <> 580 AND "0" <> 581 AND "0" <> 582 AND "0" <> 583 AND "0" <> 584 AND "0" <> 585 AND "0" <> 586 AND "0" <> 587 AND "0" <> 588 AND "0" <> 589 AND "0" <> 590 AND "0" <> 591 AND "0" <> 592 AND "0" <> 593 AND "0" <> 594 AND "0" <> 595 AND "0" <> 596 AND "0" <> 597 AND "0" <> 598 AND "0" <> 599 AND "0" <> 600 AND "0" <> 601 AND "0" <> 602 AND "0" <> 603 AND "0" <> 604 AND "0" <> 605 AND "0" <> 606 AND "0" <> 607 AND "0" <> 608 AND "0" <> 609 AND "0" <> 610 AND "0" <> 611 AND "0" <> 612 AND "0" <> 613 AND "0" <> 614 AND "0" <> 615 AND "0" <> 616 AND "0" <> 617 AND "0" <> 618 AND "0" <> 619 AND "0" <> 620 AND "0" <> 621 AND "0" <> 622 AND "0" <> 623 AND "0" <> 624 AND "0" <> 625 AND "0" <> 626 AND "0" <> 627 AND "0" <> 628 AND "0" <> 629 AND "0" <> 630 AND "0" <> 631 AND "0" <> 632 AND "0" <> 633 AND "0" <> 634 AND "0" <> 635 AND "0" <> 636 AND "0" <> 637 AND "0" <> 638 AND "0" <> 639 AND "0" <> 640 AND "0" <> 641 AND "0" <> 642 AND "0" <> 643 AND "0" <> 644 AND "0" <> 645 AND "0" <> 646 AND "0" <> 647 AND "0" <> 648 AND "0" <> 649 AND "0" <> 650 AND "0" <> 651 AND "0" <> 652 AND "0" <> 653 AND "0" <> 654 AND "0" <> 655 AND "0" <> 656 AND "0" <> 657 AND "0" <> 658 AND "0" <> 659 AND "0" <> 660 AND "0" <> 661 AND "0" <> 662 AND "0" <> 663 AND "0" <> 664 AND "0" <> 665 AND "0" <> 666 AND "0" <> 667 AND "0" <> 668 AND "0" <> 669 AND "0" <> 670 AND "0" <> 671 AND "0" <> 672 AND "0" <> 673 AND "0" <> 674 AND "0" <> 675 AND "0" <> 676 AND "0" <> 677 AND "0" <> 678 AND "0" <> 679 AND "0" <> 680 AND "0" <> 681 AND "0" <> 682 AND "0" <> 683 AND "0" <> 684 AND "0" <> 685 AND "0" <> 686 AND "0" <> 687 AND "0" <> 688 AND "0" <> 689 AND "0" <> 690 AND "0" <> 691 AND "0" <> 692 AND "0" <> 693 AND "0" <> 694 AND "0" <> 695 AND "0" <> 696 AND "0" <> 697 AND "0" <> 698 AND "0" <> 699 AND "0" <> 700 AND "0" <> 701 AND "0" <> 702 AND "0" <> 703 AND "0" <> 704 AND "0" <> 705 AND "0" <> 706 AND "0" <> 707 AND "0" <> 708 AND "0" <> 709 AND "0" <> 710 AND "0" <> 711 AND "0" <> 712 AND "0" <> 713 AND "0" <> 714 AND "0" <> 715 AND "0" <> 716 AND "0" <> 717 AND "0" <> 718 AND "0" <> 719 AND "0" <> 720 AND "0" <> 721 AND "0" <> 722 AND "0" <> 723 AND "0" <> 724 AND "0" <> 725 AND "0" <> 726 AND "0" <> 727 AND "0" <> 728 AND "0" <> 729 AND "0" <> 730 AND "0" <> 731 AND "0" <> 732 AND "0" <> 733 AND "0" <> 734 AND "0" <> 735 AND "0" <> 736 AND "0" <> 737 AND "0" <> 738 AND "0" <> 739 AND "0" <> 740 AND "0" <> 741 AND "0" <> 742 AND "0" <> 743 AND "0" <> 744 AND "0" <> 745 AND "0" <> 746 AND "0" <> 747 AND "0" <> 748 AND "0" <> 749 AND "0" <> 750 AND "0" <> 751 AND "0" <> 752 AND "0" <> 753 AND "0" <> 754 AND "0" <> 755 AND "0" <> 756 AND "0" <> 757 AND "0" <> 758 AND "0" <> 759 AND "0" <> 760 AND "0" <> 761 AND "0" <> 762 AND "0" <> 763 AND "0" <> 764 AND "0" <> 765 AND "0" <> 766 AND "0" <> 767 AND "0" <> 768 AND "0" <> 769 AND "0" <> 770 AND "0" <> 771 AND "0" <> 772 AND "0" <> 773 AND "0" <> 774 AND "0" <> 775 AND "0" <> 776 AND "0" <> 777 AND "0" <> 778 AND "0" <> 779 AND "0" <> 780 AND "0" <> 781 AND "0" <> 782 AND "0" <> 783 AND "0" <> 784 AND "0" <> 785 AND "0" <> 786 AND "0" <> 787 AND "0" <> 788 AND "0" <> 789 AND "0" <> 790 AND "0" <> 791 AND "0" <> 792 AND "0" <> 793 AND "0" <> 794 AND "0" <> 795 AND "0" <> 796 AND "0" <> 797 AND "0" <> 798 AND "0" <> 799 AND "0" <> 800 AND "0" <> 801 AND "0" <> 802 AND "0" <> 803 AND "0" <> 804 AND "0" <> 805 AND "0" <> 806 AND "0" <> 807 AND "0" <> 808 AND "0" <> 809 AND "0" <> 810 AND "0" <> 811 AND "0" <> 812 AND "0" <> 813 AND "0" <> 814 AND "0" <> 815 AND "0" <> 816 AND "0" <> 817 AND "0" <> 818 AND "0" <> 819 AND "0" <> 820 AND "0" <> 821 AND "0" <> 822 AND "0" <> 823 AND "0" <> 824 AND "0" <> 825 AND "0" <> 826 AND "0" <> 827 AND "0" <> 828 AND "0" <> 829 AND "0" <> 830 AND "0" <> 831 AND "0" <> 832 AND "0" <> 833 AND "0" <> 834 AND "0" <> 835 AND "0" <> 836 AND "0" <> 837 AND "0" <> 838 AND "0" <> 839 AND "0" <> 840 AND "0" <> 841 AND "0" <> 842 AND "0" <> 843 AND "0" <> 844 AND "0" <> 845 AND "0" <> 846 AND "0" <> 847 AND "0" <> 848 AND "0" <> 849 AND "0" <> 850 AND "0" <> 851 AND "0" <> 852 AND "0" <> 853 AND "0" <> 854 AND "0" <> 855 AND "0" <> 856 AND "0" <> 857 AND "0" <> 858 AND "0" <> 859 AND "0" <> 860 AND "0" <> 861 AND "0" <> 862 AND "0" <> 863 AND "0" <> 864 AND "0" <> 865 AND "0" <> 866 AND "0" <> 867 AND "0" <> 868 AND "0" <> 869 AND "0" <> 870 AND "0" <> 871 AND "0" <> 872 AND "0" <> 873 AND "0" <> 874 AND "0" <> 875 AND "0" <> 876 AND "0" <> 877 AND "0" <> 878 AND "0" <> 879 AND "0" <> 880 AND "0" <> 881 AND "0" <> 882 AND "0" <> 883 AND "0" <> 884 AND "0" <> 885 AND "0" <> 886 AND "0" <> 887 AND "0" <> 888 AND "0" <> 889 AND "0" <> 890 AND "0" <> 891 AND "0" <> 892 AND "0" <> 893 AND "0" <> 894 AND "0" <> 895 AND "0" <> 896 AND "0" <> 897 AND "0" <> 898 AND "0" <> 899 AND "0" <> 900 AND "0" <> 901 AND "0" <> 902 AND "0" <> 903 AND "0" <> 904 AND "0" <> 905 AND "0" <> 906 AND "0" <> 907 AND "0" <> 908 AND "0" <> 909 AND "0" <> 910 AND "0" <> 911 AND "0" <> 912 AND "0" <> 913 AND "0" <> 914 AND "0" <> 915 AND "0" <> 916 AND "0" <> 917 AND "0" <> 918 AND "0" <> 919 AND "0" <> 920 AND "0" <> 921 AND "0" <> 922 AND "0" <> 923 AND "0" <> 924 AND "0" <> 925 AND "0" <> 926 AND "0" <> 927 AND "0" <> 928 AND "0" <> 929 AND "0" <> 930 AND "0" <> 931 AND "0" <> 932 AND "0" <> 933 AND "0" <> 934 AND "0" <> 935 AND "0" <> 936 AND "0" <> 937 AND "0" <> 938 AND "0" <> 939 AND "0" <> 940 AND "0" <> 941 AND "0" <> 942 AND "0" <> 943 AND "0" <> 944 AND "0" <> 945 AND "0" <> 946 AND "0" <> 947 AND "0" <> 948 AND "0" <> 949 AND "0" <> 950 AND "0" <> 951 AND "0" <> 952 AND "0" <> 953 AND "0" <> 954 AND "0" <> 955 AND "0" <> 956 AND "0" <> 957 AND "0" <> 958 AND "0" <> 959 AND "0" <> 960 AND "0" <> 961 AND "0" <> 962 AND "0" <> 963 AND "0" <> 964 AND "0" <> 965 AND "0" <> 966 AND "0" <> 967 AND "0" <> 968 AND "0" <> 969 AND "0" <> 970 AND "0" <> 971 AND "0" <> 972 AND "0" <> 973 AND "0" <> 974 AND "0" <> 975 AND "0" <> 976 AND "0" <> 977 AND "0" <> 978 AND "0" <> 979 AND "0" <> 980 AND "0" <> 981 AND "0" <> 982 AND "0" <> 983 AND "0" <> 984 AND "0" <> 985 AND "0" <> 986 AND "0" <> 987 AND "0" <> 988 AND "0" <> 989 AND "0" <> 990 AND "0" <> 991
+
+query I
+SELECT count(*) FROM sqlite_query({db}, 'SELECT * FROM copy_wide_filters')
+----
+1
+
+statement ok
+CREATE TABLE {db}.copy_wide_join AS SELECT w.* FROM {db}.target t LEFT JOIN {db}.wide w ON t.k = w."0"
+
+query I
+SELECT count(*) FROM sqlite_query({db}, 'SELECT * FROM copy_wide_join')
+----
+1
+
+# a comparison that converts the value of an indexed column, beside many checks
+statement ok
+CREATE TABLE {db}.wide_text AS SELECT *, 'x' AS v FROM {db}.wide
+
+statement ok
+FROM sqlite_query({db}, 'UPDATE wide_text SET v = x''32''')
+
+statement ok
+FROM sqlite_query({db}, 'CREATE INDEX wide_text_index ON wide_text("0", v)')
+
+statement error
+CREATE TABLE {db}.copy_wide_text AS SELECT * FROM {db}.wide_text WHERE "0" = 1 AND v = 1
+----
+column was declared as text, found "2" of type "blob" instead
+
+statement ok
+FROM sqlite_query({db}, 'CREATE VIEW right_view AS SELECT t.v, o.k FROM target t RIGHT JOIN other o ON t.k = o.k WHERE o.k < 3')
+
+statement ok
+CREATE TABLE {db}.copy_view AS SELECT * FROM {db}.right_view
+
+query II
+SELECT v, k FROM sqlite_query({db}, 'SELECT v, k FROM copy_view ORDER BY k')
+----
+NULL	1
+21	2
+
+query II
+SELECT k, v FROM sqlite_query({db}, 'SELECT k, v FROM copy_right ORDER BY k')
+----
+1	NULL
+2	21
+
+query II
+SELECT k, other_k FROM sqlite_query({db}, 'SELECT k, other_k FROM copy_distinct')
+----
+2	2
+
+query III
+SELECT row_id, k, v FROM sqlite_query({db}, 'SELECT row_id, k, v FROM copy_rowid')
+----
+1	2	21
+
+endloop
+
+# the stored query of a view keeps its disjunctions
+statement ok
+CREATE VIEW s.or_view AS SELECT k FROM s.other WHERE (k = 1 OR k = 2) AND (k = 1 OR j = 20)
+
+query I
+SELECT sql FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''or_view''')
+----
+CREATE VIEW "or_view" AS SELECT "k" FROM "other" WHERE ((("k" = 1) OR ("k" = 2)) AND (("k" = 1) OR ("j" = 20)))
+
+# the statements are pushed down
+query II
+EXPLAIN SELECT k, j + 1 FROM s.other WHERE k = 1 OR k = 2
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*FROM "other" WHERE \("k" IN \(1, 2\)\) AND duckdb_check_type.*
+
+query II
+EXPLAIN SELECT k, j + 1 FROM s.other WHERE k < 2 OR k > 5
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*FROM "other" WHERE \(NOT \(NOT \(\("k" < 2\) OR \("k" > 5\)\)\)\) AND duckdb_check_type.*
+
+query II
+EXPLAIN SELECT x + 1 FROM s.mixed_view
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*FROM \(SELECT \* FROM "mixed" WHERE \("k" = 4\) AND duckdb_check_type\("k", 'BIGINT', 'k'\) AND duckdb_check_type\("i", 'BIGINT', 'i'\)\) AS "mixed".*
+
+query II
+EXPLAIN SELECT 1 FROM s.other a JOIN s.other b USING (j) UNION ALL SELECT 2
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*FROM "other" AS "a" WHERE duckdb_check_type\("j", 'BIGINT', 'j'\).*
+
+query II
+EXPLAIN SELECT k, i + 1 FROM s.mixed WHERE s = 'f' AND i + 1 > 0
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*FROM \(SELECT \* FROM "mixed" WHERE \("s" = 'f'\) AND duckdb_check_type\("k", 'BIGINT', 'k'\) AND duckdb_check_type\("i", 'BIGINT', 'i'\) AND duckdb_check_type\("s", 'VARCHAR', 's'\)\) AS "mixed" WHERE \(\("s" = 'f'\) AND .*
+
+query II
+EXPLAIN SELECT m.k, i + j FROM s.mixed m JOIN s.other o ON m.k = o.k AND j = 60 WHERE s = 'f'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*FROM "mixed" AS "m" WHERE \("s" = 'f'\) AND duckdb_check_type.*FROM "other" AS "o" WHERE \("j" = 60\) AND duckdb_check_type.* ON \(\("m"."k" = "o"."k"\) AND \("j" = 60\)\)\).*
+
+query II
+EXPLAIN SELECT m.k, o.j + 1 FROM s.mixed m LEFT JOIN s.other o ON m.k = o.k AND o.j <> 0 AND o.k <> 3 WHERE m.k IN (2, 3)
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*LEFT JOIN \(SELECT \* FROM "other" AS "o" WHERE \("o"."j" <> 0\) AND \("o"."k" <> 3\) AND duckdb_check_type\("k", 'BIGINT', 'k'\) AND duckdb_check_type\("j", 'BIGINT', 'j'\)\) AS "o" ON \(\("m"."k" = "o"."k"\) AND .*
+
+query II
+EXPLAIN SELECT k, o.j + 1 FROM s.mixed m LEFT JOIN s.other o USING (k)
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*LEFT JOIN \(SELECT \* FROM "other" AS "o" WHERE duckdb_check_type\("k", 'BIGINT', 'k'\) AND duckdb_check_type\("j", 'BIGINT', 'j'\)\) AS "o" USING \("k"\).*
+
+query II
+EXPLAIN SELECT q.k, o.j + 1 FROM s.other o RIGHT JOIN (SELECT k FROM s.mixed) q ON o.k = q.k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*RIGHT JOIN \(SELECT "k" FROM .*
+
+query II
+EXPLAIN SELECT rowid, k + 1 FROM s.target ORDER BY rowid
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*"rowid" AS "rowid".*
+
+# SQLite does not merge the subquery of a table with many checks into a CREATE TABLE AS, the copy of a filter is in it
+query II
+EXPLAIN CREATE TABLE s.copy_wide_explain AS SELECT * FROM s.wide WHERE "0" = 1
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE.*\(\("0".*=.*1\).*AND.*duckdb_check_type\("0",.*LIMIT.*-1\).*AS.*"wide".*WHERE.*\("0".*=.*1\).*
+
+query II
+EXPLAIN CREATE TABLE s.copy_target_explain AS SELECT * FROM s.target WHERE k = 2
+----
+physical_plan	<!REGEX>:(?s).*LIMIT.*
+
+query II
+EXPLAIN SELECT * FROM s.wide ORDER BY "0"
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*'999'\)\)\) AS "wide" ORDER BY.*
+
+# SQLite would join a table that it reads through a subquery without its indexes in these places
+query II
+EXPLAIN SELECT DISTINCT m.k, o.j + 1 FROM s.mixed m LEFT JOIN s.other o ON m.k = o.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN CREATE TABLE s.copy_right_explain AS SELECT t.k FROM s.target t RIGHT JOIN s.other o ON t.k = o.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN CREATE TABLE s.copy_nested_explain AS SELECT t.k FROM (s.target t RIGHT JOIN s.other o ON t.k = o.k) JOIN s.target x ON x.k = o.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT m.k, o.j + 1 FROM s.mixed m RIGHT JOIN s.other o ON m.k = o.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT m.k, o.j + 1 FROM s.mixed m FULL JOIN s.other o ON m.k = o.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN UPDATE s.target SET v = m.i FROM s.mixed m WHERE target.k + 3 = m.k AND m.s = 'f'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*FROM \(SELECT \* FROM "mixed" AS "m" WHERE \("m"."s" = 'f'\) AND duckdb_check_type.*\) AS "m" WHERE \(\(duckdb_add\("target"."k", 3, 'BIGINT'\) = "m"."k"\) AND \("m"."s" = 'f'\)\) AND duckdb_check_type\("target"."k", 'BIGINT', 'k'\).*
+
+query II
+EXPLAIN DELETE FROM s.target USING s.mixed m WHERE target.v = m.k AND m.s = 'f'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*EXISTS \(SELECT 1 FROM \(SELECT \* FROM "mixed" AS "m" WHERE \("m"."s" = 'f'\) AND duckdb_check_type.*\) AS "m" WHERE \(\("target"."v" = "m"."k"\) AND \("m"."s" = 'f'\)\)\) AND duckdb_check_type\("target"."v", 'BIGINT', 'v'\).*
