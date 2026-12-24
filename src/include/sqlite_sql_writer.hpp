@@ -116,6 +116,12 @@ private:
 	string WriteViewRef(const BaseTableRef &ref, ViewCatalogEntry &view);
 	optional_ptr<SQLiteTableEntry> LookupTable(const QualifiedName &qualified_name);
 	bool IsCTEReference(const BaseTableRef &ref);
+	//! Collects the columns that an expression compares with a constant and those inside a function or a cast
+	void CollectComparedColumns(const ParsedExpression &expr, bool is_operand);
+	//! Collects them from the conditions of the joins of a table reference
+	void CollectComparedColumns(const TableRef &ref);
+	//! Throws if SQLite would compute a function for a constant that the query compares its column with
+	void VerifyComparedColumns();
 
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
@@ -245,6 +251,10 @@ private:
 	vector<reference<const CommonTableExpressionMap>> cte_scopes;
 	//! The tables in scope at the current position in the query (e.g. the FROM clause of the enclosing SELECT)
 	vector<vector<reference<const unique_ptr<TableRef>>>> table_scopes;
+	//! The columns that the WHERE clauses and join conditions of the query compare with a constant
+	case_insensitive_set_t compared_columns;
+	//! The columns that they have inside a function, an operator or a cast
+	case_insensitive_set_t operand_columns;
 	//! Cache of inferred expression types
 	unordered_map<const ParsedExpression *, LogicalType> type_cache;
 	//! Cache of the result types and names of the queries, CTEs and VALUES lists of the written query
