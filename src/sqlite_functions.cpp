@@ -450,8 +450,6 @@ static void SQLiteLikeFunction(sqlite3_context *context, int argc, sqlite3_value
 		}
 	}
 	SQLiteRunFunction(context, [&]() {
-		auto str = SQLiteTextArgument(argv[0]);
-		auto pattern = SQLiteTextArgument(argv[1]);
 		bool has_escape = false;
 		char escape = '\0';
 		if (argc > 2) {
@@ -462,12 +460,20 @@ static void SQLiteLikeFunction(sqlite3_context *context, int argc, sqlite3_value
 			has_escape = !escape_str.empty();
 			escape = has_escape ? escape_str[0] : '\0';
 		}
+		bool result;
 		if (CASE_INSENSITIVE) {
-			str = SQLiteLowerCase(str);
-			pattern = SQLiteLowerCase(pattern);
+			auto str = SQLiteLowerCase(SQLiteTextArgument(argv[0]));
+			auto pattern = SQLiteLowerCase(SQLiteTextArgument(argv[1]));
 			escape = StringUtil::CharacterToLower(escape);
+			result = SQLiteLikeMatches(str.c_str(), str.size(), pattern.c_str(), pattern.size(), has_escape, escape);
+		} else {
+			// without a copy of the string and the pattern
+			auto str = const_char_ptr_cast(sqlite3_value_text(argv[0]));
+			auto pattern = const_char_ptr_cast(sqlite3_value_text(argv[1]));
+			result = SQLiteLikeMatches(str ? str : "", NumericCast<idx_t>(sqlite3_value_bytes(argv[0])),
+			                           pattern ? pattern : "", NumericCast<idx_t>(sqlite3_value_bytes(argv[1])),
+			                           has_escape, escape);
 		}
-		bool result = SQLiteLikeMatches(str.c_str(), str.size(), pattern.c_str(), pattern.size(), has_escape, escape);
 		sqlite3_result_int64(context, result ? 1 : 0);
 	});
 }
@@ -1315,11 +1321,60 @@ static int64_t SQLiteCharacterCount(const string &str) {
 	return count;
 }
 
+//! The position of a character, counted from a position on (0 is the first character there or behind it) - the size
+//! of the string if it does not have that many characters
+static idx_t SQLiteCharacterPosition(const char *data, idx_t size, idx_t position, idx_t index) {
+	if (index >= size - position) {
+		// a character has at least one byte
+		return size;
+	}
+	for (; position < size; position++) {
+		if (IsCharacter(data[position])) {
+			if (index == 0) {
+				return position;
+			}
+			index--;
+		}
+	}
+	return size;
+}
+
+//! duckdb_length(string) - the number of characters of the whole string, SQLite's length stops at a NUL byte
+static void SQLiteLengthFunction(sqlite3_context *context, int argc, sqlite3_value **argv) {
+	if (SQLiteHasNull(argc, argv)) {
+		sqlite3_result_null(context);
+		return;
+	}
+	auto data = const_char_ptr_cast(sqlite3_value_text(argv[0]));
+	auto size = sqlite3_value_bytes(argv[0]);
+	int64_t count = 0;
+	for (int i = 0; data && i < size; i++) {
+		count += IsCharacter(data[i]);
+	}
+	sqlite3_result_int64(context, count);
+}
+
 //! The substring of a string with DuckDB's semantics (offsets / lengths that are negative or out of range)
 static string SQLiteSubstring(const string &str, int64_t offset, int64_t length) {
 	Vector result(LogicalType::VARCHAR, 1);
 	auto substring = SubstringUnicode(result, string_t(str.c_str(), NumericCast<uint32_t>(str.size())), offset, length);
 	return substring.GetString();
+}
+
+//! Whether DuckDB's substring accepts a value as an offset or a length that is not negative
+static bool SQLiteInSubstringRange(int64_t value) {
+	return value >= 0 && value <= int64_t(NumericLimits<uint32_t>::Maximum());
+}
+
+//! DuckDB slices the bytes of a substring when the bytes up to its end are ASCII
+static bool SQLiteSetAsciiSubstring(sqlite3_context *context, const char *data, idx_t size, idx_t start, idx_t count) {
+	start = MinValue<idx_t>(size, start);
+	auto end = MinValue<idx_t>(size, start + count);
+	if (!IsAscii(data, end)) {
+		return false;
+	}
+	SQLiteSetText(context, data + start, end - start);
+	return true;
 }
 
 //! duckdb_substring(string, offset[, length])
@@ -1329,8 +1384,22 @@ static void SQLiteSubstringFunction(sqlite3_context *context, int argc, sqlite3_
 		return;
 	}
 	SQLiteRunFunction(context, [&]() {
+		auto offset = sqlite3_value_int64(argv[1]);
 		auto length = argc > 2 ? sqlite3_value_int64(argv[2]) : int64_t(NumericLimits<uint32_t>::Maximum());
-		auto result = SQLiteSubstring(SQLiteTextArgument(argv[0]), sqlite3_value_int64(argv[1]), length);
+		auto data = const_char_ptr_cast(sqlite3_value_text(argv[0]));
+		if (data && offset >= 1 && SQLiteInSubstringRange(offset) && SQLiteInSubstringRange(length)) {
+			// the characters from the offset on, without a copy of the string
+			auto size = NumericCast<idx_t>(sqlite3_value_bytes(argv[0]));
+			auto first = NumericCast<idx_t>(offset - 1);
+			if (SQLiteSetAsciiSubstring(context, data, size, first, NumericCast<idx_t>(length))) {
+				return;
+			}
+			auto start = SQLiteCharacterPosition(data, size, 0, first);
+			auto end = SQLiteCharacterPosition(data, size, start, NumericCast<idx_t>(length));
+			SQLiteSetText(context, data + start, end - start);
+			return;
+		}
+		auto result = SQLiteSubstring(SQLiteTextArgument(argv[0]), offset, length);
 		SQLiteSetText(context, result.c_str(), result.size());
 	});
 }
@@ -1343,8 +1412,42 @@ static void SQLiteLeftRightFunction(sqlite3_context *context, int argc, sqlite3_
 		return;
 	}
 	SQLiteRunFunction(context, [&]() {
-		auto str = SQLiteTextArgument(argv[0]);
 		int64_t pos = sqlite3_value_int64(argv[1]);
+		auto data = const_char_ptr_cast(sqlite3_value_text(argv[0]));
+		if (data && pos >= 0) {
+			// the first or last characters, without a copy of the string
+			auto size = NumericCast<idx_t>(sqlite3_value_bytes(argv[0]));
+			idx_t first = 0;
+			auto count = NumericCast<idx_t>(pos);
+			if (!LEFT) {
+				// right counts from the last character of the string
+				string_t text(data, NumericCast<uint32_t>(size));
+				auto characters = NumericCast<idx_t>(Length<string_t, int64_t>(text));
+				count = MinValue<idx_t>(characters, count);
+				first = characters - count;
+			}
+			if (SQLiteSetAsciiSubstring(context, data, size, first, count)) {
+				return;
+			}
+			idx_t start = 0;
+			idx_t end = size;
+			if (!LEFT) {
+				for (start = size; pos > 0 && start > 0; pos--) {
+					start--;
+					while (start > 0 && !IsCharacter(data[start])) {
+						start--;
+					}
+				}
+			}
+			// bytes in front of the first character are not part of the result
+			start = SQLiteCharacterPosition(data, size, start, 0);
+			if (LEFT) {
+				end = SQLiteCharacterPosition(data, size, start, NumericCast<idx_t>(pos));
+			}
+			SQLiteSetText(context, data + start, end - start);
+			return;
+		}
+		auto str = SQLiteTextArgument(argv[0]);
 		auto num_characters = SQLiteCharacterCount(str);
 		string result;
 		if (LEFT) {
@@ -2132,6 +2235,7 @@ void SQLiteFunctions::Register(sqlite3 *db) {
 	    {"duckdb_regexp_extract", 4, SQLiteRegexpExtractFunction},
 	    {"duckdb_to_base64", 1, SQLiteBase64Function<true>},
 	    {"duckdb_from_base64", 1, SQLiteBase64Function<false>},
+	    {"duckdb_length", 1, SQLiteLengthFunction},
 	    {"duckdb_substring", 2, SQLiteSubstringFunction},
 	    {"duckdb_substring", 3, SQLiteSubstringFunction},
 	    {"duckdb_left", 2, SQLiteLeftRightFunction<true>},

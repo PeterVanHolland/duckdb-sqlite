@@ -1,0 +1,529 @@
+# name: test/sql/remote_pushdown/remote_pushdown_like_filter.test
+# description: A LIKE of the extension gets a GLOB for the start of its pattern where it filters by a table column
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_like_filter.db' AS l (TYPE SQLITE)
+
+statement ok
+CREATE TABLE l.t AS SELECT i AS k, printf('%04dx%02d', (i * 37) % 2000, i % 7) AS s FROM range(2000) r(i)
+
+statement ok
+CALL sqlite_query('l', 'CREATE INDEX t_s ON t(s)')
+
+statement ok
+CALL sqlite_query('l', 'CREATE VIEW v_ok AS SELECT k, s LIKE ''001_x%'' AS ok FROM t')
+
+statement ok
+CALL sqlite_query('l', 'CREATE VIEW v_upper AS SELECT k, ''x'' || upper(s) AS v, s AS w FROM t')
+
+# a view that is not pushed down
+statement ok
+CALL sqlite_query('l', 'CREATE VIEW v_local AS SELECT k, random() AS ok FROM t')
+
+# a view with a CTE of its own name
+statement ok
+CALL sqlite_query('l', 'CREATE VIEW v_self AS WITH v_self AS (SELECT k, s FROM t) SELECT k, s FROM v_self')
+
+# a table with an index on an expression
+statement ok
+CREATE TABLE l.e AS SELECT k, s FROM l.t
+
+statement ok
+CALL sqlite_query('l', 'CREATE INDEX e_xs ON e(''x'' || s)')
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_like_filter.db' AS s (TYPE SQLITE)
+
+# the results are the same with and without remote pushdown
+foreach db l s
+
+query II
+SELECT count(*), min(k) FROM (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t) q WHERE ok
+----
+10	487
+
+query II
+SELECT count(*), min(k) FROM {db}.v_ok WHERE ok
+----
+10	487
+
+query II
+WITH c AS (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t) SELECT count(*), min(k) FROM c WHERE ok
+----
+10	487
+
+query II
+SELECT count(*), min(k) FROM (SELECT k, ok FROM (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t) a) b WHERE NOT ok
+----
+1990	0
+
+query II
+SELECT count(*), min(a) FROM (SELECT k, s LIKE '001_x%' OR s LIKE '19_9x%' FROM {db}.t) q(a, ok) WHERE ok
+----
+20	107
+
+query II
+SELECT count(*), min(k) FROM {db}.t WHERE CAST(s LIKE '001_x%' AS BOOLEAN)
+----
+10	487
+
+query II
+SELECT count(*), min(k) FROM (SELECT k, 'x' || upper(s) AS v FROM {db}.t) q WHERE v LIKE 'x001_X%'
+----
+10	487
+
+query II
+SELECT count(*), min(k) FROM {db}.v_upper WHERE v LIKE 'x001_X%' AND w LIKE '001_x%'
+----
+10	487
+
+query II
+WITH c(a, v) AS (SELECT k, 'x' || upper(s) FROM {db}.t) SELECT count(*), min(a) FROM c WHERE v LIKE 'x001_X%'
+----
+10	487
+
+query II
+SELECT count(*), min(k) FROM (SELECT * FROM (SELECT k, 'x' || upper(s) AS v FROM {db}.t)) q WHERE v LIKE 'x001_X%'
+----
+10	487
+
+query I
+SELECT count(*) FILTER (WHERE ok) FROM (SELECT s LIKE '001_x%' AS ok FROM {db}.t) q
+----
+10
+
+query II
+SELECT count(*), min(x) FROM (SELECT ok, k AS x FROM (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t) a WHERE x >= 0) b WHERE ok
+----
+10	487
+
+query II
+WITH c AS MATERIALIZED (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t) SELECT count(*), min(k) FROM c WHERE ok
+----
+10	487
+
+query II
+WITH c AS (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t) SELECT count(*), min(k) FROM (SELECT k, ok FROM c) q WHERE ok
+----
+10	487
+
+query II
+WITH c AS (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t) SELECT k AS x, ok FROM c WHERE ok AND x >= 0 ORDER BY x LIMIT 2
+----
+487	true
+541	true
+
+query II
+SELECT count(*), min(k) FROM (SELECT k, NOT ok AS nok FROM (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t) a) b WHERE NOT nok
+----
+10	487
+
+query II
+SELECT count(*), min(k) FROM (SELECT k, s LIKE '001_x%' AS ok, row_number() OVER (ORDER BY k) AS rn FROM {db}.t) q WHERE ok
+----
+10	487
+
+query I
+SELECT count(*) FROM (WITH c AS (SELECT k, 'x' || upper(s) AS v FROM {db}.t) SELECT k, v FROM c) q WHERE v LIKE 'x001_X%'
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT 'x' || upper(s) AS v FROM {db}.t GROUP BY s) q WHERE v LIKE 'x001_X%'
+----
+10
+
+query I
+SELECT count(*) FROM (WITH v_upper AS (SELECT k, s AS v FROM {db}.t) SELECT k, v FROM v_upper) q WHERE v LIKE '001_x%'
+----
+10
+
+query I
+WITH a AS (SELECT k, s FROM {db}.t), b AS (SELECT k, s FROM a) SELECT count(*) FROM (WITH a AS (SELECT k, upper(s) AS s FROM {db}.t) SELECT k, s FROM b WHERE s LIKE '001_x%') q
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT k, CAST(s AS VARCHAR) AS v FROM {db}.t) q WHERE v LIKE '001_x%'
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT 'x' || s AS v FROM {db}.e) q WHERE v LIKE 'x001_x%'
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT 'x' || s AS v FROM {db}.v_self) q WHERE v LIKE 'x001_x%'
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT v LIKE 'x001_X%' AS ok FROM (SELECT *, 'x' || upper(s) AS v FROM {db}.t) a) b WHERE ok
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT v LIKE 'x001_X%' AS ok FROM (SELECT 'x' || upper(s) AS v FROM {db}.t) a) b WHERE ok
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT v LIKE 'x001_X%' AS ok FROM (SELECT DISTINCT 'x' || upper(s) AS v FROM {db}.t) a) b WHERE ok
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT v LIKE '001_x%' AS ok FROM (SELECT CAST(s AS VARCHAR) AS v FROM {db}.t) a) b WHERE ok
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT v LIKE '001_x%' AS ok FROM (SELECT s AS v FROM {db}.t) a) b WHERE ok
+----
+10
+
+query II
+WITH a AS (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t), b AS (SELECT * FROM a WHERE ok) SELECT count(*), min(k) FROM b
+----
+10	487
+
+query II
+WITH a AS (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t), b AS (SELECT k, ok AND k >= 0 AS keep FROM a), c AS (SELECT k FROM b WHERE keep) SELECT count(*), min(k) FROM c
+----
+10	487
+
+query II
+SELECT count(*), min(k) FROM (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t ORDER BY k) q WHERE ok
+----
+10	487
+
+query I
+SELECT count(*) FROM (SELECT s LIKE '001_x%' AS ok FROM {db}.t ORDER BY row_number() OVER (ORDER BY k)) q WHERE ok
+----
+10
+
+query I
+WITH a AS (WITH v_local AS (SELECT k, s LIKE '19_9x%' AS ok FROM {db}.t) SELECT k FROM v_local WHERE ok) SELECT count(*) FROM a
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT k, s LIKE '001_x%' AND EXISTS (SELECT 1 FROM (SELECT * FROM {db}.t) x WHERE x.s LIKE '19_9x%') AS ok FROM {db}.t) q WHERE ok
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT 'x' || upper(s) AS v FROM {db}.t GROUP BY s HAVING count(*) > 0) q WHERE v LIKE 'x001_X%'
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT 'x' || upper(s) AS v FROM {db}.t QUALIFY row_number() OVER (ORDER BY k) > 0) q WHERE v LIKE 'x001_X%'
+----
+10
+
+query II
+SELECT count(*), min(k) FROM (SELECT k, s LIKE '001_x%' AS ok FROM {db}.t ORDER BY k LIMIT 1000) q WHERE ok
+----
+5	487
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT 'x' || upper(s) AS v FROM {db}.t) q WHERE v LIKE 'x001_X%'
+----
+10
+
+query I
+SELECT count(*) FROM {db}.t a JOIN (SELECT k, 'x' || upper(s) AS s FROM {db}.t) b ON a.k = b.k WHERE a.s LIKE '001_x%' AND b.s LIKE 'x001_X%'
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT upper(s) AS s FROM {db}.t) a RIGHT JOIN {db}.t b USING (s) WHERE s LIKE '001_x%'
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT *, 'x' || upper(s) AS v FROM {db}.t) q(a, b) WHERE b LIKE '001_x%'
+----
+10
+
+endloop
+
+# a CTE of the name of the table that it reads is not pushed down
+statement ok
+USE s
+
+query I
+WITH t AS (SELECT k, s FROM t) SELECT count(*) FROM t WHERE s LIKE '001_x%'
+----
+10
+
+statement ok
+USE memory
+
+# nor is a CTE of the name of the table that a view in it reads
+query I
+WITH t AS (SELECT k, w AS s FROM s.v_upper) SELECT count(*) FROM t WHERE s LIKE '001_x%'
+----
+10
+
+# an expression of a subquery, a view or a CTE that a term of the WHERE clause names is written with the GLOB
+query II
+EXPLAIN SELECT count(*), min(k) FROM (SELECT k, s LIKE '001_x%' AS ok FROM s.t) q WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) AS "ok" FROM.*WHERE "ok".*
+
+query II
+EXPLAIN SELECT count(*), min(k) FROM s.v_ok WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) AS "ok" FROM.*WHERE "ok".*
+
+query II
+EXPLAIN WITH c AS (SELECT k, s LIKE '001_x%' AS ok FROM s.t) SELECT count(*), min(k) FROM c WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) AS "ok" FROM.*WHERE "ok".*
+
+# also through a subquery that passes it on, under a NOT, with a column alias list and for every term of it
+query II
+EXPLAIN SELECT count(*), min(k) FROM (SELECT k, ok FROM (SELECT k, s LIKE '001_x%' AS ok FROM s.t) a) b WHERE NOT ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) AS "ok" FROM.*WHERE \(NOT "ok"\).*
+
+query II
+EXPLAIN SELECT count(*), min(a) FROM (SELECT k, s LIKE '001_x%' OR s LIKE '19_9x%' FROM s.t) q(a, ok) WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) OR \(\("s" GLOB '19\*'\) AND duckdb_like\("s", '19_9x%'\)\).*
+
+query II
+EXPLAIN SELECT count(*), min(x) FROM (SELECT ok, k AS x FROM (SELECT k, s LIKE '001_x%' AS ok FROM s.t) a WHERE x >= 0) b WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) AS "ok" FROM.*WHERE "ok".*
+
+query II
+EXPLAIN WITH c AS (SELECT k, s LIKE '001_x%' AS ok FROM s.t) SELECT count(*), min(k) FROM (SELECT k, ok FROM c) q WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) AS "ok" FROM.*WHERE "ok".*
+
+query II
+EXPLAIN WITH c AS (SELECT k, s LIKE '001_x%' AS ok FROM s.t) SELECT k AS x, ok FROM c WHERE ok AND x >= 0 ORDER BY x LIMIT 2
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) AS "ok" FROM.*WHERE \("ok" AND.*
+
+query II
+EXPLAIN SELECT count(*), min(k) FROM (SELECT k, NOT ok AS nok FROM (SELECT k, s LIKE '001_x%' AS ok FROM s.t) a) b WHERE NOT nok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) AS "ok" FROM.*WHERE \(NOT "nok"\).*
+
+query II
+EXPLAIN WITH a AS (SELECT k, s LIKE '001_x%' AS ok FROM s.t), b AS (SELECT * FROM a WHERE ok) SELECT count(*), min(k) FROM b
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) AS "ok" FROM.*WHERE "ok".*
+
+query II
+EXPLAIN WITH a AS (SELECT k, s LIKE '001_x%' AS ok FROM s.t), b AS (SELECT k, ok AND k >= 0 AS keep FROM a), c AS (SELECT k FROM b WHERE keep) SELECT count(*), min(k) FROM c
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) AS "ok" FROM.*WHERE "keep".*
+
+query II
+EXPLAIN SELECT count(*), min(k) FROM (SELECT k, s LIKE '001_x%' AS ok FROM s.t ORDER BY k) q WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*, \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\) AS "ok" FROM.*WHERE "ok".*
+
+# a CTE of a CTE has the name of a view that is not pushed down, the view is not looked up
+query II
+EXPLAIN WITH a AS (WITH v_local AS (SELECT k, s LIKE '19_9x%' AS ok FROM s.t) SELECT k FROM v_local WHERE ok) SELECT count(*) FROM a
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(\("s" GLOB '19\*'\) AND duckdb_like\("s", '19_9x%'\)\) AS "ok".*
+
+# a filter of a subquery inside such an expression is a filter of its own
+query II
+EXPLAIN SELECT count(*) FROM (SELECT k, s LIKE '001_x%' AND EXISTS (SELECT 1 FROM (SELECT * FROM s.t) x WHERE x.s LIKE '19_9x%') AS ok FROM s.t) q WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("x"\."s" GLOB '19\*'\) AND duckdb_like\("x"\."s", '19_9x%'\)\).*
+
+# such an expression gets the GLOB only for a column that column references alone trace to a table
+query II
+EXPLAIN SELECT count(*) FROM (SELECT v LIKE 'x001_X%' AS ok FROM (SELECT DISTINCT 'x' || upper(s) AS v FROM s.t) a) b WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(SELECT duckdb_like\("v", 'x001_X%'\) AS "ok" FROM.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT v LIKE '001_x%' AS ok FROM (SELECT CAST(s AS VARCHAR) AS v FROM s.t) a) b WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(SELECT duckdb_like\("v", '001_x%'\) AS "ok" FROM.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT v LIKE '001_x%' AS ok FROM (SELECT s AS v FROM s.t) a) b WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(SELECT \(\("v" GLOB '001\*'\) AND duckdb_like\("v", '001_x%'\)\) AS "ok" FROM.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT v LIKE 'x001_X%' AS ok FROM (SELECT *, 'x' || upper(s) AS v FROM s.t) a) b WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(SELECT duckdb_like\("v", 'x001_X%'\) AS "ok" FROM.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT v LIKE 'x001_X%' AS ok FROM (SELECT 'x' || upper(s) AS v FROM s.t) a) b WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(SELECT duckdb_like\("v", 'x001_X%'\) AS "ok" FROM.*
+
+# SQLite searches the index for such a statement
+query I
+SELECT count(*) FROM sqlite_query('s', 'EXPLAIN QUERY PLAN SELECT count(*) FROM (SELECT "k", (("s" GLOB ''001*'') AND duckdb_like("s", ''001_x%'')) AS "ok" FROM "t") AS "q" WHERE "ok"') WHERE detail LIKE 'SEARCH%t_s%'
+----
+1
+
+query I
+SELECT count(*) FROM sqlite_query('s', 'EXPLAIN QUERY PLAN SELECT count(*) FROM (SELECT "k", duckdb_like("s", ''001_x%'') AS "ok" FROM "t") AS "q" WHERE "ok"') WHERE detail LIKE 'SEARCH%t_s%'
+----
+0
+
+# an expression that only the select list returns stays the function alone, where SQLite evaluates both sides
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE ok) FROM (SELECT s LIKE '001_x%' AS ok FROM s.t) q
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(SELECT duckdb_like\("s", '001_x%'\) AS "ok" FROM.*
+
+# nor does the expression of a query that SQLite computes on its own
+query II
+EXPLAIN WITH c AS MATERIALIZED (SELECT k, s LIKE '001_x%' AS ok FROM s.t) SELECT count(*), min(k) FROM c WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*MATERIALIZED \(SELECT "k", duckdb_like\("s", '001_x%'\) AS "ok" FROM.*
+
+query II
+EXPLAIN SELECT count(*), min(k) FROM (SELECT k, s LIKE '001_x%' AS ok FROM s.t ORDER BY k LIMIT 1000) q WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(SELECT "k", duckdb_like\("s", '001_x%'\) AS "ok" FROM.*
+
+query II
+EXPLAIN SELECT count(*), min(k) FROM (SELECT k, s LIKE '001_x%' AS ok, row_number() OVER (ORDER BY k) AS rn FROM s.t) q WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(SELECT "k", duckdb_like\("s", '001_x%'\) AS "ok", row_number.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT s LIKE '001_x%' AS ok FROM s.t ORDER BY row_number() OVER (ORDER BY k)) q WHERE ok
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(SELECT duckdb_like\("s", '001_x%'\) AS "ok" FROM.*
+
+# a cast to BOOLEAN does not hide a term
+query II
+EXPLAIN SELECT count(*), min(k) FROM s.t WHERE CAST(s LIKE '001_x%' AS BOOLEAN)
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\).*
+
+# a column that a subquery, a view or a CTE computes gets no GLOB, SQLite would evaluate its expression twice
+query II
+EXPLAIN SELECT count(*), min(k) FROM (SELECT k, 'x' || upper(s) AS v FROM s.t) q WHERE v LIKE 'x001_X%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE duckdb_like\("v", 'x001_X%'\).*
+
+query II
+EXPLAIN SELECT count(*), min(k) FROM s.v_upper WHERE v LIKE 'x001_X%' AND w LIKE '001_x%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(duckdb_like\("v", 'x001_X%'\) AND \(\("w" GLOB '001\*'\) AND duckdb_like\("w", '001_x%'\)\)\).*
+
+query II
+EXPLAIN WITH c(a, v) AS (SELECT k, 'x' || upper(s) FROM s.t) SELECT count(*), min(a) FROM c WHERE v LIKE 'x001_X%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE duckdb_like\("v", 'x001_X%'\).*
+
+# the other side of a join keeps its GLOB
+query II
+EXPLAIN SELECT count(*) FROM s.t a JOIN (SELECT k, 'x' || upper(s) AS s FROM s.t) b ON a.k = b.k WHERE a.s LIKE '001_x%' AND b.s LIKE 'x001_X%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\(\("a"\."s" GLOB '001\*'\) AND duckdb_like\("a"\."s", '001_x%'\)\) AND duckdb_like\("b"\."s", 'x001_X%'\)\).*
+
+# a column of a query that SQLite computes on its own, of a join with USING or behind a star keeps the GLOB
+query II
+EXPLAIN SELECT count(*) FROM (SELECT DISTINCT 'x' || upper(s) AS v FROM s.t) q WHERE v LIKE 'x001_X%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("v" GLOB 'x001\*'\) AND duckdb_like\("v", 'x001_X%'\)\).*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT 'x' || upper(s) AS v FROM s.t GROUP BY s) q WHERE v LIKE 'x001_X%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("v" GLOB 'x001\*'\) AND duckdb_like\("v", 'x001_X%'\)\).*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT 'x' || upper(s) AS v FROM s.t GROUP BY s HAVING count(*) > 0) q WHERE v LIKE 'x001_X%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("v" GLOB 'x001\*'\) AND duckdb_like\("v", 'x001_X%'\)\).*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT 'x' || upper(s) AS v FROM s.t QUALIFY row_number() OVER (ORDER BY k) > 0) q WHERE v LIKE 'x001_X%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("v" GLOB 'x001\*'\) AND duckdb_like\("v", 'x001_X%'\)\).*
+
+# SQLite can search an index on the expression of a computed column, which keeps the GLOB
+query II
+EXPLAIN SELECT count(*) FROM (SELECT 'x' || s AS v FROM s.e) q WHERE v LIKE 'x001_x%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("v" GLOB 'x001\*'\) AND duckdb_like\("v", 'x001_x%'\)\).*
+
+query I
+SELECT count(*) FROM sqlite_query('s', 'EXPLAIN QUERY PLAN SELECT count(*) FROM (SELECT (''x'' || "s") AS "v" FROM "e") AS "q" WHERE (("v" GLOB ''x001*'') AND duckdb_like("v", ''x001_x%''))') WHERE detail LIKE 'SEARCH%e_xs%'
+----
+1
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT 'x' || b.s AS v FROM s.t a JOIN s.e b ON a.k = b.k) q WHERE v LIKE 'x001_x%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("v" GLOB 'x001\*'\) AND duckdb_like\("v", 'x001_x%'\)\).*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT 'x' || s AS v FROM s.t) q WHERE v LIKE 'x001_x%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE duckdb_like\("v", 'x001_x%'\).*
+
+# the tables below a query with CTEs of its own are not looked up
+query II
+EXPLAIN SELECT count(*) FROM (SELECT 'x' || s AS v FROM s.v_self) q WHERE v LIKE 'x001_x%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("v" GLOB 'x001\*'\) AND duckdb_like\("v", 'x001_x%'\)\).*
+
+# a cast of a column passes the column on
+query II
+EXPLAIN SELECT count(*) FROM (SELECT k, CAST(s AS VARCHAR) AS v FROM s.t) q WHERE v LIKE '001_x%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("v" GLOB '001\*'\) AND duckdb_like\("v", '001_x%'\)\).*
+
+query II
+EXPLAIN SELECT count(*) FROM (WITH c AS (SELECT k, 'x' || upper(s) AS v FROM s.t) SELECT k, v FROM c) q WHERE v LIKE 'x001_X%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("v" GLOB 'x001\*'\) AND duckdb_like\("v", 'x001_X%'\)\).*
+
+# a CTE of the query around a subquery reads a CTE that the subquery hides
+query II
+EXPLAIN WITH a AS (SELECT k, s FROM s.t), b AS (SELECT k, s FROM a) SELECT count(*) FROM (WITH a AS (SELECT k, upper(s) AS s FROM s.t) SELECT k, s FROM b WHERE s LIKE '001_x%') q
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\).*
+
+# a CTE of a subquery has the name of a view here, the view is not looked up
+query II
+EXPLAIN SELECT count(*) FROM (WITH v_upper AS (SELECT k, s AS v FROM s.t) SELECT k, v FROM v_upper) q WHERE v LIKE '001_x%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("v" GLOB '001\*'\) AND duckdb_like\("v", '001_x%'\)\).*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT upper(s) AS s FROM s.t) a RIGHT JOIN s.t b USING (s) WHERE s LIKE '001_x%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("s" GLOB '001\*'\) AND duckdb_like\("s", '001_x%'\)\).*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT *, 'x' || upper(s) AS v FROM s.t) q(a, b) WHERE b LIKE '001_x%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("b" GLOB '001\*'\) AND duckdb_like\("b", '001_x%'\)\).*
+
+query II
+EXPLAIN SELECT count(*), min(k) FROM (SELECT * FROM (SELECT k, 'x' || upper(s) AS v FROM s.t)) q WHERE v LIKE 'x001_X%'
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*WHERE \(\("v" GLOB 'x001\*'\) AND duckdb_like\("v", 'x001_X%'\)\).*

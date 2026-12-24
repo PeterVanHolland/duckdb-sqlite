@@ -25,7 +25,7 @@ void SQLiteTableEntry::LoadIndexes(ClientContext &context) {
 	shape.rowid_name = rowid_name;
 	shape.integer_primary_key = integer_primary_key;
 	auto &db = Transaction::Get(context, catalog).Cast<SQLiteTransaction>().GetDB(context);
-	indexed_columns = db.GetIndexedColumns(name.GetIdentifierName(), shape, non_binary_unique_key);
+	indexed_columns = db.GetIndexedColumns(name.GetIdentifierName(), shape, non_binary_unique_key, expression_index);
 	indexes_loaded = true;
 }
 
@@ -39,6 +39,12 @@ bool SQLiteTableEntry::HasNonBinaryUniqueKey(ClientContext &context) {
 	lock_guard<mutex> guard(metadata_lock);
 	LoadIndexes(context);
 	return non_binary_unique_key;
+}
+
+bool SQLiteTableEntry::HasExpressionIndex(ClientContext &context) {
+	lock_guard<mutex> guard(metadata_lock);
+	LoadIndexes(context);
+	return expression_index;
 }
 
 bool SQLiteTableEntry::GetRowIdInfo(SQLiteDB &db, RowIdInfo &info) {

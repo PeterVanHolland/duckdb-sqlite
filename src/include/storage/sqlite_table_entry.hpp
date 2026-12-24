@@ -63,6 +63,8 @@ public:
 	//! Whether a unique index (or the primary key) compares a column with a collation other than BINARY - SQLite then
 	//! finds conflicts that DuckDB does not
 	bool HasNonBinaryUniqueKey(ClientContext &context);
+	//! Whether an index of the table has an expression as a key
+	bool HasExpressionIndex(ClientContext &context);
 	//! The range of the row ids, cached on the entry - false if it is not suitable for a parallel scan
 	bool GetRowIdInfo(SQLiteDB &db, RowIdInfo &info);
 	//! Makes the next GetRowIdInfo read the range again - called after the transaction modifies the table
@@ -80,6 +82,7 @@ private:
 	bool indexes_loaded = false;
 	case_insensitive_set_t indexed_columns;
 	bool non_binary_unique_key = false;
+	bool expression_index = false;
 	bool row_id_info_loaded = false;
 	bool has_row_id_info = false;
 	RowIdInfo row_id_info;
