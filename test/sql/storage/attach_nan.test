@@ -1,0 +1,321 @@
+# name: test/sql/storage/attach_nan.test
+# description: A NaN is not written to SQLite as NULL: SQLite has no NaN
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_nan.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.t (k INTEGER, d DOUBLE, f FLOAT)
+
+statement ok
+CREATE TABLE m (k INTEGER, d DOUBLE)
+
+statement ok
+INSERT INTO m VALUES (10, 1.5), (11, 'nan'), (12, 2.5)
+
+# INSERT of a DOUBLE and of a FLOAT
+statement error
+INSERT INTO s.t VALUES (1, 'nan'::DOUBLE, 1.5)
+----
+NaN cannot be represented in SQLite
+
+statement error
+INSERT INTO s.t VALUES (1, 1.5, 'nan'::FLOAT)
+----
+NaN cannot be represented in SQLite
+
+statement error
+INSERT INTO s.t BY NAME SELECT 1 AS k, 'nan'::DOUBLE AS d
+----
+NaN cannot be represented in SQLite
+
+# the rows in front of the NaN are not kept
+statement error
+INSERT INTO s.t SELECT k, d, NULL FROM m ORDER BY k
+----
+NaN cannot be represented in SQLite
+
+query I
+SELECT count(*) FROM s.t
+----
+0
+
+# infinity and NULL are stored, and a NaN that the statement replaces
+statement ok
+INSERT INTO s.t VALUES (2, 'inf'::DOUBLE, '-inf'::FLOAT), (3, NULL, NULL)
+
+statement ok
+INSERT INTO s.t SELECT k, nullif(d, 'nan'), nullif(d::FLOAT, 'nan') FROM m
+
+query IRRII
+SELECT k, d, f, d IS NULL, isnan(d) FROM s.t ORDER BY k
+----
+2	inf	-inf	false	false
+3	NULL	NULL	true	NULL
+10	1.5	1.5	false	false
+11	NULL	NULL	true	NULL
+12	2.5	2.5	false	false
+
+# UPDATE with a NaN result, with a constant and with a parameter
+statement error
+UPDATE s.t SET d = d - d WHERE k = 2
+----
+NaN cannot be represented in SQLite
+
+statement error
+UPDATE s.t SET f = 'nan' WHERE k = 10
+----
+NaN cannot be represented in SQLite
+
+statement ok
+PREPARE u AS UPDATE s.t SET d = $1 WHERE k = 12
+
+statement error
+EXECUTE u('nan'::DOUBLE)
+----
+NaN cannot be represented in SQLite
+
+query R
+SELECT d FROM s.t WHERE k = 12
+----
+2.5
+
+statement ok
+EXECUTE u(3.5)
+
+# an UPDATE of several rows changes none of them, the NaN is in the last row of the scan
+statement error
+UPDATE s.t SET d = CASE WHEN k = 12 THEN 'nan'::DOUBLE ELSE 0.0 END WHERE k IN (2, 10, 12)
+----
+NaN cannot be represented in SQLite
+
+# the second column of an UPDATE
+statement error
+UPDATE s.t SET d = 0.0, f = 'nan' WHERE k = 10
+----
+NaN cannot be represented in SQLite
+
+query IRR
+SELECT k, d, f FROM s.t WHERE k IN (2, 10, 12) ORDER BY k
+----
+2	inf	-inf
+10	1.5	1.5
+12	3.5	2.5
+
+# CREATE TABLE AS creates no table
+statement error
+CREATE TABLE s.c AS SELECT k, d FROM m
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT * FROM s.c
+----
+does not exist
+
+statement error
+CREATE TABLE s.cf AS SELECT 'nan'::FLOAT AS f
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT * FROM s.cf
+----
+does not exist
+
+# a NaN behind the first chunk of an INSERT
+statement error
+INSERT INTO s.t SELECT 100 + i, CASE WHEN i = 4999 THEN 'nan'::DOUBLE ELSE i END, NULL FROM range(5000) r(i)
+----
+NaN cannot be represented in SQLite
+
+query I
+SELECT count(*) FROM s.t WHERE k >= 100
+----
+0
+
+# ON CONFLICT DO UPDATE
+statement ok
+CREATE TABLE s.p (k INTEGER PRIMARY KEY, d DOUBLE)
+
+statement ok
+INSERT INTO s.p VALUES (1, 1.5)
+
+statement error
+INSERT INTO s.p VALUES (1, 2.5) ON CONFLICT (k) DO UPDATE SET d = 'nan'::DOUBLE
+----
+NaN cannot be represented in SQLite
+
+statement error
+INSERT INTO s.p VALUES (1, 'nan') ON CONFLICT (k) DO UPDATE SET d = excluded.d
+----
+NaN cannot be represented in SQLite
+
+statement error
+INSERT INTO s.p VALUES (2, 'nan') ON CONFLICT (k) DO UPDATE SET d = excluded.d
+----
+NaN cannot be represented in SQLite
+
+# DO NOTHING does not write the row
+statement ok
+INSERT INTO s.p VALUES (1, 'nan') ON CONFLICT (k) DO NOTHING
+
+query IR
+SELECT * FROM s.p
+----
+1	1.5
+
+# a NaN is refused before SQLite decides what happens to the row
+statement ok
+FROM sqlite_query('s', 'CREATE TABLE ig (k INTEGER PRIMARY KEY ON CONFLICT IGNORE, d REAL)')
+
+statement ok
+INSERT INTO s.ig VALUES (1, 1.5)
+
+statement ok
+INSERT INTO s.ig VALUES (1, 2.5)
+
+statement error
+INSERT INTO s.ig VALUES (1, 'nan')
+----
+NaN cannot be represented in SQLite
+
+query IR
+SELECT * FROM s.ig
+----
+1	1.5
+
+# COPY into the table
+statement ok
+COPY (SELECT 20 AS k, 'nan'::DOUBLE AS d, 1.5::FLOAT AS f) TO '{TEST_DIR}/attach_nan.csv'
+
+statement error
+COPY s.t FROM '{TEST_DIR}/attach_nan.csv'
+----
+NaN cannot be represented in SQLite
+
+# inside a transaction the statement fails and the transaction is aborted
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.t VALUES (30, 1.5, 1.5)
+
+statement error
+INSERT INTO s.t SELECT k + 21, d, NULL FROM m ORDER BY k
+----
+NaN cannot be represented in SQLite
+
+statement error
+INSERT INTO s.t VALUES (40, 2.5, 1.5)
+----
+Current transaction is aborted
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM s.t WHERE k >= 20
+----
+0
+
+# a parameter of sqlite_query
+statement error
+SELECT * FROM sqlite_query('s', 'INSERT INTO t VALUES (40, ?, NULL) RETURNING k', params = row('nan'::DOUBLE))
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT k FROM t WHERE d < ?', params = row('nan'::DOUBLE))
+----
+NaN cannot be represented in SQLite
+
+# a statement without a result binds its parameters in another place
+statement error
+SELECT * FROM sqlite_query('s', 'INSERT INTO t VALUES (41, ?, NULL)', params = row('nan'::DOUBLE))
+----
+NaN cannot be represented in SQLite
+
+statement ok
+SELECT * FROM sqlite_query('s', 'INSERT INTO t VALUES (41, ?, NULL)', params = row(-4.5::DOUBLE))
+
+# the second parameter
+statement error
+SELECT * FROM sqlite_query('s', 'SELECT ? AS a, ? AS b', params = row(1.5::DOUBLE, 'nan'::DOUBLE))
+----
+NaN cannot be represented in SQLite
+
+statement error
+SELECT * FROM sqlite_query('s', 'INSERT INTO t VALUES (?, ?, NULL)', params = row(42::BIGINT, 'nan'::DOUBLE))
+----
+NaN cannot be represented in SQLite
+
+query T
+SELECT c0::VARCHAR FROM sqlite_query('s', 'SELECT ?', params = row(1.0000000000000002::DOUBLE), column_types = ['DOUBLE'])
+----
+1.0000000000000002
+
+query IR
+SELECT k, d FROM s.t WHERE k >= 40
+----
+41	-4.5
+
+query I
+SELECT * FROM sqlite_query('s', 'SELECT k FROM t WHERE d > ? ORDER BY k', params = row('inf'::DOUBLE * -1))
+----
+2
+10
+12
+41
+
+# a NaN in a comparison is not sent to SQLite
+query I
+SELECT k FROM s.t WHERE d < 'nan'::DOUBLE ORDER BY k
+----
+2
+10
+12
+41
+
+# other values are bound as they are
+statement ok
+INSERT INTO s.t VALUES (50, 1.0000000000000002, -2.5), (51, 0.0, '-0.0'::DOUBLE), (52, -1e308, 1e-30)
+
+query ITT
+SELECT k, d::VARCHAR, f::VARCHAR FROM s.t WHERE k >= 50 ORDER BY k
+----
+50	1.0000000000000002	-2.5
+51	0.0	-0.0
+52	-1e+308	1e-30
+
+# a column behind the third one, and a subnormal value
+statement ok
+CREATE TABLE s.w (a INTEGER, b INTEGER, c INTEGER, d DOUBLE, e DOUBLE)
+
+statement error
+INSERT INTO s.w VALUES (1, 2, 3, 4.5, 'nan')
+----
+NaN cannot be represented in SQLite
+
+statement ok
+INSERT INTO s.w VALUES (1, 2, 3, 4.5, 1e-310)
+
+query IIIRT
+SELECT a, b, c, d, e::VARCHAR FROM s.w
+----
+1	2	3	4.5	1e-310
+
+# text and nested values keep it
+statement ok
+CREATE TABLE s.v (k INTEGER, v VARCHAR, l DOUBLE[], st STRUCT(x DOUBLE))
+
+statement ok
+INSERT INTO s.v VALUES (1, 'nan'::DOUBLE, ['nan'::DOUBLE, 1.5], {'x': 'nan'::DOUBLE})
+
+query ITTT
+SELECT * FROM s.v
+----
+1	nan	[nan, 1.5]	{'x': nan}

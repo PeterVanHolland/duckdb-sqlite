@@ -2,6 +2,8 @@
 #include "sqlite_db.hpp"
 #include "sqlite_scanner.hpp"
 
+#include <cmath>
+
 namespace duckdb {
 
 SQLiteStatement::SQLiteStatement() : db(nullptr), stmt(nullptr) {
@@ -147,6 +149,11 @@ void SQLiteStatement::Bind(idx_t col, int64_t value) {
 
 template <>
 void SQLiteStatement::Bind(idx_t col, double value) {
+	if (std::isnan(value)) {
+		// sqlite3_bind_double silently binds NULL for a NaN
+		throw InvalidInputException("NaN cannot be represented in SQLite, where it would become NULL - replace it "
+		                            "first, e.g. with nullif(x, 'nan')");
+	}
 	SQLiteUtils::Check(sqlite3_bind_double(stmt, col + 1, value), db);
 }
 
