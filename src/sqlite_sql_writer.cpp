@@ -1321,7 +1321,12 @@ string SQLiteSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
 		// the target of a DML statement cannot be read through a subquery - convert its columns where they are used
 		auto column = ResolveTargetColumn(column_ref);
 		if (column) {
-			dml_read_columns.insert(column->Name().GetIdentifierName());
+			// the excluded values of an ON CONFLICT clause come from the statement, they are not read from the table
+			bool is_excluded =
+			    dml_bindings.size() > 1 && names.size() > 1 && names[names.size() - 2] == dml_bindings[1];
+			if (!is_excluded) {
+				dml_read_columns.insert(column->Name().GetIdentifierName());
+			}
 			auto read = SQLiteColumnRead(*dml_target, *column, result);
 			if (!read.empty()) {
 				if (column->Type().id() == LogicalTypeId::DATE || column->Type().id() == LogicalTypeId::TIMESTAMP) {
@@ -4908,10 +4913,19 @@ string SQLiteSQLWriter::WriteOnConflict(const OnConflictInfo &info, SQLiteTableE
 	dml_target = &table;
 	dml_bindings = {target_binding.empty() ? table.name : target_binding, Identifier("excluded")};
 	dml_scope = table_scopes.size();
+	dml_read_columns.clear();
 	result += " DO UPDATE SET " + WriteSetClause(*info.set_info, table);
+	string condition;
 	if (info.set_info->condition) {
-		result += " WHERE " + WriteCondition(*info.set_info->condition);
+		condition = WriteCondition(*info.set_info->condition);
 	}
+	// the columns of the existing row that the statement refers to are checked like the table scan checks them, as in
+	// UPDATE and DELETE - in front of the condition, DuckDB scans the columns it needs before the condition is tested
+	auto checks = WriteDMLCondition(string());
+	if (!condition.empty()) {
+		checks += (checks.empty() ? " WHERE " : " AND ") + condition;
+	}
+	result += checks;
 	dml_target = nullptr;
 	table_scopes.pop_back();
 	return result;
