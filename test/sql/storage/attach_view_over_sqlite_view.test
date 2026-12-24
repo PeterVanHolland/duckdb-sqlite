@@ -116,7 +116,7 @@ top
 
 # a view that is created or replaced also changes the views that read it
 statement ok
-CREATE TABLE copy AS SELECT '5' AS t
+CREATE TABLE s.copy AS SELECT '5' AS t
 
 statement ok
 CALL sqlite_query('s', 'CREATE VIEW last_copy AS SELECT max(t) AS m FROM copy')
@@ -128,6 +128,9 @@ query TT
 SELECT top.m, last_copy.m FROM s.top, s.last_copy
 ----
 10.0	5
+
+statement ok
+DROP TABLE s.copy
 
 statement ok
 CREATE VIEW s.copy AS SELECT t FROM s.sums

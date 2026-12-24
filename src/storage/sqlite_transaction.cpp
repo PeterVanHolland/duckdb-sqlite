@@ -18,10 +18,12 @@
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/default_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -33,16 +35,22 @@
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/main/extension_helper.hpp"
 
 namespace duckdb {
 
 class SQLiteViewEntry : public ViewCatalogEntry {
 public:
-	SQLiteViewEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateViewInfo &info, bool evaluated_by_sqlite,
-	                bool casts_to_other_types, bool calls_user_functions, bool has_repeated_names)
+	SQLiteViewEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateViewInfo &info,
+	                unique_ptr<SelectStatement> qualified_query, bool evaluated_by_sqlite, bool casts_to_other_types,
+	                bool calls_user_functions, bool has_repeated_names)
 	    : ViewCatalogEntry(catalog, schema, info), evaluated_by_sqlite(evaluated_by_sqlite),
 	      casts_to_other_types(casts_to_other_types), calls_user_functions(calls_user_functions),
-	      has_repeated_names(has_repeated_names) {
+	      has_repeated_names(has_repeated_names), qualified_query(std::move(qualified_query)) {
+	}
+
+	const SelectStatement &GetQuery() override {
+		return qualified_query ? *qualified_query : ViewCatalogEntry::GetQuery();
 	}
 
 	const bool evaluated_by_sqlite;
@@ -52,6 +60,10 @@ public:
 	const bool calls_user_functions;
 	//! Whether the view has repeated columns, DuckDB and SQLite give them other names
 	const bool has_repeated_names;
+
+private:
+	//! The query with the full names of its tables, not set if SQLite evaluates the view
+	const unique_ptr<SelectStatement> qualified_query;
 };
 
 class SQLiteCatalogMap {
@@ -253,6 +265,61 @@ unique_ptr<CreateIndexInfo> FromCreateIndex(ClientContext &context, SQLiteDB &db
 		ExtractColumnIds(*expr, table, *info);
 	}
 	return info;
+}
+
+static unique_ptr<CreateViewInfo> ParseCreateView(ClientContext &context, const string &sql) {
+	Parser parser(context);
+	parser.ParseQuery(sql);
+	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::CREATE_STATEMENT ||
+	    parser.statements[0]->Cast<CreateStatement>().info->type != CatalogType::VIEW_ENTRY) {
+		throw BinderException("Failed to create view from SQL string - \"%s\"", sql);
+	}
+	auto &create_statement = parser.statements[0]->Cast<CreateStatement>();
+	return unique_ptr_cast<CreateInfo, CreateViewInfo>(std::move(create_statement.info));
+}
+
+//! Get the query of a view with full table names, so that it does not read other tables of the session
+static unique_ptr<SelectStatement> QualifyViewQuery(ClientContext &context, SQLiteCatalog &catalog, SQLiteDB &db,
+                                                    SQLiteCatalogMap &catalog_map, const CreateViewInfo &info) {
+	auto query = unique_ptr_cast<SQLStatement, SelectStatement>(info.query->Copy());
+	vector<pair<reference<ParsedExpression>, Identifier>> column_names;
+	ParsedExpressionIterator::EnumerateQueryNodes(*query->node, [&](QueryNode &node) {
+		if (node.type == QueryNodeType::SELECT_NODE) {
+			for (auto &expr : node.Cast<SelectNode>().select_list) {
+				column_names.emplace_back(*expr, expr->GetName());
+			}
+		}
+	});
+	SQLiteSQLWriter::EnumerateTables(*query->node, [&](BaseTableRef &table) {
+		auto name = table.Table();
+		if (name != info.GetViewName()) {
+			if (catalog_map.GetEntry(name.GetIdentifierName()) ||
+			    db.GetEntryType(name.GetIdentifierName()) != CatalogType::INVALID) {
+				table.SetQualifiedName(catalog.GetMainSchema().GetQualifiedName(name));
+				return;
+			}
+			optional_ptr<CatalogEntry> session_entry;
+			try {
+				EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, QualifiedName(name));
+				session_entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+			} catch (std::exception &) {
+				// a view of another database that cannot be read
+			}
+			// a view of DuckDB, e.g. duckdb_tables, or the path of a file
+			if (session_entry ? session_entry->internal : ExtensionHelper::IsFullPath(name.GetIdentifierName())) {
+				return;
+			}
+		}
+		// DuckDB cannot bind this clause, so the view fails unless the table is in a CTE that is not used
+		table.at_clause = make_uniq<AtClause>(Identifier("VERSION"), make_uniq<DefaultExpression>());
+	});
+	for (auto &column : column_names) {
+		// the text of an expression is its name when it has no alias
+		if (column.first.get().GetName() != column.second) {
+			column.first.get().SetAlias(column.second);
+		}
+	}
+	return query;
 }
 
 //! SQLite reads a name in double quotes that it cannot find as a string, but not a name in backticks
@@ -771,7 +838,7 @@ static bool TryGetColumnArguments(SQLiteStatement &stmt, const CreateViewInfo &i
 
 static bool TryEvaluateInSQLite(ClientContext &context, SQLiteCatalog &catalog, SQLiteDB &db,
                                 const SQLiteViewQuery &query, const string &sql, const string &view_sql,
-                                CreateViewInfo &info, string &arguments) {
+                                CreateViewInfo &info, SelectStatement &qualified_query, string &arguments) {
 	auto written_by_duckdb = IsWrittenByDuckDB(sql, info, query);
 	if (written_by_duckdb && !query.reads_sqlite_view) {
 		return false;
@@ -782,6 +849,7 @@ static bool TryEvaluateInSQLite(ClientContext &context, SQLiteCatalog &catalog, 
 	}
 	if (!written_by_duckdb) {
 		SetSQLiteOrder(*info.query->node);
+		SetSQLiteOrder(*qualified_query.node);
 	}
 	if (query.casts_to_other_types) {
 		return false;
@@ -806,7 +874,7 @@ static bool TryEvaluateInSQLite(ClientContext &context, SQLiteCatalog &catalog, 
 	if (!TryGetColumnArguments(stmt, info, written_by_duckdb, arguments)) {
 		return false;
 	}
-	auto statement = info.query->Copy();
+	auto statement = qualified_query.Copy();
 	auto binder = Binder::CreateBinder(context);
 	binder->SetSearchPath(catalog, DEFAULT_SCHEMA);
 	auto plan = binder->Bind(*statement).plan;
@@ -851,8 +919,13 @@ optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &con
 		sqlite_db.GetViewInfo(entry_name, sql);
 
 		unique_ptr<CreateViewInfo> view_info;
+		unique_ptr<SelectStatement> qualified_query;
 		try {
-			view_info = CreateViewInfo::FromCreateView(context, sqlite_catalog.GetMainSchema(), sql);
+			auto info = ParseCreateView(context, sql);
+			qualified_query = QualifyViewQuery(context, sqlite_catalog, sqlite_db, *catalog_map, *info);
+			Binder::BindView(context, *qualified_query, sqlite_catalog.GetName(), {sqlite_catalog.GetMainSchema().name},
+			                 nullptr, info->aliases, info->types, info->names);
+			view_info = std::move(info);
 		} catch (std::exception &) {
 			// DuckDB cannot bind the view, so SQLite evaluates it
 		}
@@ -865,8 +938,8 @@ optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &con
 		if (view_info) {
 			// DuckDB would compare the numbers of a view that SQLite evaluates as text
 			SQLiteViewQuery query(context, sqlite_db, *catalog_map, *view_info);
-			evaluated_by_sqlite =
-			    TryEvaluateInSQLite(context, sqlite_catalog, sqlite_db, query, sql, view_sql, *view_info, arguments);
+			evaluated_by_sqlite = TryEvaluateInSQLite(context, sqlite_catalog, sqlite_db, query, sql, view_sql,
+			                                          *view_info, *qualified_query, arguments);
 			casts_to_other_types = query.casts_to_other_types;
 			calls_user_functions = query.calls_user_functions;
 			has_repeated_names = HasRepeatedNames(view_info->names, view_info->aliases);
@@ -876,11 +949,12 @@ optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &con
 			    "CREATE VIEW %s AS FROM sqlite_query(%s, %s%s)", SQLIdentifier(entry_name),
 			    SQLString(sqlite_catalog.GetName().GetIdentifierName()), SQLString(view_sql), arguments);
 			view_info = CreateViewInfo::FromCreateView(context, sqlite_catalog.GetMainSchema(), view_def);
+			qualified_query.reset();
 		}
 		view_info->internal = false;
-		result =
-		    make_uniq<SQLiteViewEntry>(sqlite_catalog, sqlite_catalog.GetMainSchema(), *view_info, evaluated_by_sqlite,
-		                               casts_to_other_types, calls_user_functions, has_repeated_names);
+		result = make_uniq<SQLiteViewEntry>(sqlite_catalog, sqlite_catalog.GetMainSchema(), *view_info,
+		                                    std::move(qualified_query), evaluated_by_sqlite, casts_to_other_types,
+		                                    calls_user_functions, has_repeated_names);
 		break;
 	}
 	case CatalogType::INDEX_ENTRY: {
