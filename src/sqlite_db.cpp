@@ -33,10 +33,12 @@ SQLiteDB::SQLiteDB(SQLiteDB &&other) noexcept : db(nullptr) {
 	// db must be initialized before the swap: as a constructor, the member is otherwise indeterminate,
 	// and swapping garbage into `other` would make other's destructor sqlite3_close() a wild pointer.
 	std::swap(db, other.db);
+	std::swap(busy_state, other.busy_state);
 }
 
 SQLiteDB &SQLiteDB::operator=(SQLiteDB &&other) noexcept {
 	std::swap(db, other.db);
+	std::swap(busy_state, other.busy_state);
 	return *this;
 }
 
@@ -60,16 +62,50 @@ int SQLiteDB::GetOpenFlags(const SQLiteOpenOptions &options, bool is_shared, boo
 	return flags;
 }
 
-void SQLiteDB::ApplyBusyTimeout(sqlite3 *db, const SQLiteOpenOptions &options) {
+//! Waits like the handler of sqlite3_busy_timeout, a write transaction stops waiting for spills after a timeout
+static int SQLiteBusyHandler(void *state_p, int count) {
+	static constexpr int DELAYS[] = {1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100};
+	static constexpr int TOTALS[] = {0, 1, 3, 8, 18, 33, 53, 78, 103, 128, 178, 228};
+	static constexpr int LAST = sizeof(DELAYS) / sizeof(DELAYS[0]) - 1;
+	auto &state = *static_cast<SQLiteBusyState *>(state_p);
+	bool writing = sqlite3_txn_state(state.db, nullptr) == SQLITE_TXN_WRITE;
+	if (writing && state.timed_out) {
+		return 0;
+	}
+	int delay = DELAYS[LAST];
+	int waited = TOTALS[LAST] + delay * (count - LAST);
+	if (count < LAST) {
+		delay = DELAYS[count];
+		waited = TOTALS[count];
+	}
+	delay = MinValue<int>(delay, state.timeout - waited);
+	if (delay <= 0) {
+		state.timed_out = writing;
+		return 0;
+	}
+	sqlite3_sleep(delay);
+	return 1;
+}
+
+void SQLiteDB::ApplyBusyTimeout(SQLiteDB &result, const SQLiteOpenOptions &options) {
 	if (options.busy_timeout > 0) {
 		if (options.busy_timeout > NumericLimits<int>::Maximum()) {
 			throw std::runtime_error("busy_timeout out of range - must be within "
 			                         "valid range for type int");
 		}
-		auto rc = sqlite3_busy_timeout(db, int(options.busy_timeout));
+		result.busy_state = make_uniq<SQLiteBusyState>();
+		result.busy_state->db = result.db;
+		result.busy_state->timeout = int(options.busy_timeout);
+		auto rc = sqlite3_busy_handler(result.db, SQLiteBusyHandler, result.busy_state.get());
 		if (rc != SQLITE_OK) {
 			throw std::runtime_error("Failed to set busy timeout");
 		}
+	}
+}
+
+void SQLiteDB::ResetBusyWait() {
+	if (busy_state) {
+		busy_state->timed_out = false;
 	}
 }
 
@@ -138,7 +174,7 @@ SQLiteDB SQLiteDB::OpenLocal(const string &path, const SQLiteOpenOptions &option
 		SQLiteFunctions::Register(result.db);
 	}
 
-	ApplyBusyTimeout(result.db, options);
+	ApplyBusyTimeout(result, options);
 
 	// Both values were validated against SQLite's keyword lists when the option was parsed, so they
 	// can be spliced into the PRAGMA as bare keywords.
@@ -175,7 +211,7 @@ SQLiteDB SQLiteDB::OpenWithVFS(const string &path, const SQLiteOpenOptions &opti
 		SQLiteFunctions::Register(result.db);
 	}
 
-	ApplyBusyTimeout(result.db, options);
+	ApplyBusyTimeout(result, options);
 
 	// Keep SQLite-side temp B-trees (sorter/materialization spills) in memory: this read-only VFS
 	// rejects the nameless temp-file open its xOpen would receive, and a remote read-only database has

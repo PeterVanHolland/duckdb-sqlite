@@ -99,6 +99,7 @@ void SQLiteTransaction::Start() {
 	// In-memory transactions begin here; on-disk transactions are deferred (db is not yet
 	// open) so this is a no-op for them and BEGIN runs in GetDB() on first use.
 	if (initialized.load(std::memory_order_acquire) && !started) {
+		db->ResetBusyWait();
 		db->Execute("BEGIN TRANSACTION");
 		started = true;
 	}
@@ -106,6 +107,8 @@ void SQLiteTransaction::Start() {
 void SQLiteTransaction::Commit() {
 	// Skip when the transaction never began (e.g. a remote DB attached but never queried).
 	if (started) {
+		// the commit waits for its lock, also after a spill that timed out
+		db->ResetBusyWait();
 		db->Execute("COMMIT");
 	}
 }
