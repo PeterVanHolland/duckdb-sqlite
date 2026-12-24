@@ -25,6 +25,8 @@ struct SQLiteValue {
 class SQLiteUtils {
 public:
 	static void Check(int rc, sqlite3 *db);
+	//! Throws the error of SQLite, which can quote a value or a name that is not valid UTF-8
+	[[noreturn]] static void ThrowError(sqlite3 *db);
 	static string TypeToString(int sqlite_type);
 	static LogicalType TypeToLogicalType(const string &sqlite_type);
 	//! Whether a column with this (lower case) declared type has TEXT affinity
@@ -49,6 +51,11 @@ public:
 	static Value ToDuckDBValue(const SQLiteValue &value, const LogicalType &type);
 	//! Convert a SQLite value to a time of day - a text is parsed, integers and floats are seconds since midnight
 	static dtime_t ToTime(const SQLiteValue &value);
+	//! An error message with every byte that is not part of valid UTF-8 escaped
+	static string EscapeInvalidBytes(const string &text);
+	//! The message for a value whose storage class does not fit its column
+	static string TypeMismatchMessage(const string &column_name, const string &expected, const string &value,
+	                                  int sqlite_type);
 	//! Read the value of a result column of a statement
 	static SQLiteValue ReadColumn(sqlite3_stmt *stmt, int col);
 	//! Read the value of a function argument

@@ -238,7 +238,7 @@ bool SQLiteDB::TryPrepareStrict(const string &query, string &error) {
 	SQLiteStatement stmt;
 	bool success = TryPrepare(query, stmt);
 	if (!success) {
-		error = sqlite3_errmsg(db);
+		error = SQLiteUtils::EscapeInvalidBytes(sqlite3_errmsg(db));
 	}
 	stmt.Close();
 	sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, dqs_dml, nullptr);
@@ -251,7 +251,7 @@ SQLiteStatement SQLiteDB::Prepare(const string &query) {
 	if (!TryPrepare(query, stmt)) {
 		// the query is not part of the message - it can contain the values of query parameters (e.g. in pushed down
 		// filters), sqlite_debug_show_queries shows it
-		string error = "Failed to prepare query: " + string(sqlite3_errmsg(db));
+		string error = "Failed to prepare query: " + SQLiteUtils::EscapeInvalidBytes(sqlite3_errmsg(db));
 		throw std::runtime_error(error);
 	}
 	return stmt;
@@ -263,7 +263,7 @@ int64_t SQLiteDB::Execute(const string &query) {
 	}
 	auto rc = sqlite3_exec(db, query.c_str(), nullptr, nullptr, nullptr);
 	if (rc != SQLITE_OK) {
-		string error = "Failed to execute query: " + string(sqlite3_errmsg(db));
+		string error = "Failed to execute query: " + SQLiteUtils::EscapeInvalidBytes(sqlite3_errmsg(db));
 		throw std::runtime_error(error);
 	}
 	return static_cast<int64_t>(sqlite3_changes64(db));

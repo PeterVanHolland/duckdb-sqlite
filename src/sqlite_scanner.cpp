@@ -369,7 +369,7 @@ static void SqliteApplyFilters(SqliteLocalState &state, DataChunk &output) {
 	}
 }
 
-static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+static void SqliteScanInternal(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &state = data.local_state->Cast<SqliteLocalState>();
 	auto &gstate = data.global_state->Cast<SqliteGlobalState>();
 	auto &bind_data = data.bind_data->CastNoConst<SqliteBindData>();
@@ -523,6 +523,19 @@ static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChu
 			out_idx++;
 		}
 		SqliteApplyFilters(state, output);
+	}
+}
+
+static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	try {
+		SqliteScanInternal(context, data, output);
+	} catch (std::exception &ex) {
+		// an error can quote a value or a name of SQLite, which does not have to be valid UTF-8
+		ErrorData error(ex);
+		if (Value::StringIsValid(error.RawMessage())) {
+			throw;
+		}
+		throw Exception(error.ExtraInfo(), error.Type(), SQLiteUtils::EscapeInvalidBytes(error.RawMessage()));
 	}
 }
 
