@@ -27,6 +27,7 @@ class ColumnDefinition;
 class ColumnRefExpression;
 class DeleteQueryNode;
 class ExpressionListRef;
+class JoinRef;
 class OnConflictInfo;
 class ViewCatalogEntry;
 class FunctionArgument;
@@ -99,6 +100,20 @@ public:
 	static SQLiteWriterResult WriteQuery(ClientContext &context, SQLiteCatalog &catalog, QueryNode &node);
 	//! Serialize a (DDL) statement
 	static SQLiteWriterResult WriteStatement(ClientContext &context, SQLiteCatalog &catalog, SQLStatement &statement);
+	//! What WriteViewQuery finds in a view and the views that it reads
+	struct ComparedView {
+		//! The collation to write for the columns that SQLite compares in another way
+		string collation;
+		//! The columns and queries of the views that the view reads
+		map<string, string> nested_views;
+		bool has_other_comparison = false;
+		bool divides_double_by_integer = false;
+		bool reads_integer_as_double = false;
+		bool computes_values = false;
+		bool all_varchar = false;
+	};
+	//! Write the query of a view with its meaning in DuckDB, empty if SQLite has no SQL for it
+	static string WriteViewQuery(ClientContext &context, SQLiteCatalog &catalog, QueryNode &node, ComparedView &view);
 
 	//! Collect the names of all CTEs defined anywhere in the query
 	static void CollectCTENames(QueryNode &node, identifier_set_t &cte_names);
@@ -127,6 +142,8 @@ private:
 	LogicalType RequireType(const ParsedExpression &expr);
 	//! The type of a column of a base table of an enclosing query (e.g. a correlated reference)
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
+	//! SQLite can compare a value of an untyped column in another way, but not with the collation of the column
+	void VerifyComputedValue(const ParsedExpression &expr);
 	//! The result types and names of a query (empty if they cannot be determined)
 	vector<LogicalType> InferQueryTypes(const QueryNode &node, vector<string> *names = nullptr);
 	//! As InferQueryTypes, for a part of the written query - which lives as long as the writer, so it is bound once
@@ -142,6 +159,11 @@ private:
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
 
+	static string WriteComparedQuery(ClientContext &context, SQLiteCatalog &catalog, QueryNode &node,
+	                                 ComparedView &view);
+	string WriteComparedViewRef(const BaseTableRef &ref, ViewCatalogEntry &view);
+	//! Throws if SQLite gives other names than DuckDB to the columns of a subquery or CTE
+	void VerifyComparedNames(const QueryNode &node, const vector<Identifier> &aliases);
 	//! The functions of the extension cannot be used in statements, they are executed (or stored) as is
 	void RequireExtensionFunctions(const string &construct);
 
@@ -187,10 +209,16 @@ private:
 	string WriteCTEMap(const CommonTableExpressionMap &cte_map);
 	string WriteResultModifiers(const QueryNode &node);
 	string WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node = nullptr);
+	//! The column DuckDB orders a query by for a name, SQLite looks for the name in another way
+	string WriteOrderingName(const ColumnRefExpression &key, const QueryNode &node);
+	//! Whether a star over a FROM clause item expands to a column with the given name
+	bool StarProvidesColumn(const TableRef &ref, const Identifier &relation, const Identifier &name);
 	string WriteOrderingKey(const ParsedExpression &expr);
 	//! The name of the (single) result column of a query
 	string GetResultColumnName(const QueryNode &node);
 
+	//! SQLite compares the columns of a NATURAL or USING join without a conversion
+	void VerifyJoinColumns(const JoinRef &join);
 	string WriteTableRef(const TableRef &ref);
 	string WriteBaseTableRef(const BaseTableRef &ref);
 	//! Rename the columns of a relation (SQLite has no column alias lists for relations)
@@ -232,6 +260,8 @@ private:
 	                 bool try_cast = false, bool result_value = false);
 	//! Write an expression converted to a type (e.g. the result type of a CASE)
 	string WriteAs(const ParsedExpression &expr, const LogicalType &target_type);
+	//! Write an operand of an arithmetic operator
+	string WriteOperand(const ParsedExpression &expr);
 	//! The common type that DuckDB converts a set of expressions to (e.g. the arguments of COALESCE)
 	LogicalType CommonType(const vector<reference<const ParsedExpression>> &expressions);
 	//! Write the operands of a comparison (or of IN / BETWEEN) - converted to the type DuckDB compares them as
@@ -279,6 +309,8 @@ private:
 	//! with a star)
 	case_insensitive_set_t referenced_columns;
 	bool all_columns_referenced = true;
+	//! Set by WriteViewQuery
+	optional_ptr<ComparedView> compared_view;
 };
 
 } // namespace duckdb

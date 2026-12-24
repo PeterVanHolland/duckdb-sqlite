@@ -89,6 +89,29 @@ SELECT i FROM {db}.t WHERE i = 1.0 OR i = '2'
 1
 2
 
+# a double cannot represent these decimals
+query T
+SELECT 562949953421312.3 FROM {db}.t WHERE i = 1
+----
+562949953421312.3
+
+query I
+SELECT i FROM {db}.t WHERE i < 1.00000000000000001 OR i = 1.99999999999999999
+----
+1
+
+query I
+SELECT i FROM {db}.t WHERE i + 4503599627370496 > 4503599627370496.8
+----
+1
+2
+3
+
+query II
+SELECT d * 3.14159265358979323846, i / 1.00000000000000001 FROM {db}.t WHERE i = 1
+----
+4.71238898038469	1.0
+
 query I
 SELECT i FROM {db}.t WHERE d > 1 OR d < -1e10 ORDER BY i
 ----
@@ -107,6 +130,62 @@ SELECT i, CASE i WHEN 1 THEN 'one' WHEN 2 THEN 'two' END, CASE WHEN d > 0 THEN d
 1	one	1.5
 2	two	0.0
 3	NULL	0.0
+
+query T
+SELECT CASE i WHEN 1, 2 THEN 'low' WHEN 3 THEN 'high' END FROM {db}.t ORDER BY i
+----
+low
+low
+high
+
+query T
+SELECT CASE i WHEN > 2 THEN 'high' WHEN 1 THEN 'low' END FROM {db}.t ORDER BY i
+----
+low
+NULL
+high
+
+query T
+SELECT CASE v WHEN 'a' THEN 'one' WHEN i THEN 'number' ELSE 'other' END FROM {db}.t WHERE i = 1
+----
+one
+
+# DuckDB rounds a large integer to compare it with a double
+query T
+SELECT CASE i + 10000000000000000 WHEN 1e16 THEN 'rounded' WHEN 0 THEN 'zero' END FROM {db}.t ORDER BY i
+----
+rounded
+NULL
+NULL
+
+query T
+SELECT CASE d * 0 + 1e16 WHEN 0 THEN 'zero' WHEN i + 10000000000000000 THEN 'rounded' END FROM {db}.t ORDER BY i
+----
+rounded
+NULL
+NULL
+
+query T
+SELECT CASE i + 10000000000000000 WHEN 10000000000000001.1 THEN 'equal' WHEN 0 THEN 'zero' END FROM {db}.t ORDER BY i
+----
+NULL
+NULL
+NULL
+
+query T
+SELECT CASE i + 16777216 WHEN 16777216::FLOAT THEN 'rounded' WHEN 0 THEN 'zero' END FROM {db}.t ORDER BY i
+----
+rounded
+NULL
+NULL
+
+statement ok
+CREATE OR REPLACE VIEW {db}.labels AS SELECT CASE i WHEN 1 THEN 'one' WHEN 2 THEN 'two' END FROM {db}.t
+
+query T
+SELECT column_name FROM (DESCRIBE {db}.labels)
+----
+CASE  WHEN ((i = 1)) THEN ('one') WHEN ((i = 2)) THEN ('two') ELSE NULL END
 
 query IIII
 SELECT i, coalesce(v, '-'), coalesce(d, i, 0), coalesce(NULL, i) FROM {db}.t ORDER BY i
@@ -128,6 +207,29 @@ query II
 EXPLAIN SELECT i, -7, 2.5, 'it''s', x'00ff'::BLOB, DATE '2020-02-29', TRUE FROM s.t
 ----
 physical_plan	<REGEX>:(?s).*Sqlite Query.*\(-7\).*2.5.*'it''s'.*X'00FF'.*'2020-02-29'.*, 1 AS.*
+
+# a CASE with an operand compares it with the values
+query II
+EXPLAIN SELECT CASE i WHEN 1 THEN 'one' WHEN 2 THEN v END AS c, CASE d WHEN 1 THEN i WHEN 0 THEN 0 END AS n FROM s.t
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(CASE "i" WHEN 1 THEN 'one' WHEN 2 THEN "v" ELSE NULL END\).*
+
+query II
+EXPLAIN SELECT i FROM s.t WHERE i = (SELECT CASE i WHEN 1 THEN 2 WHEN 2 THEN 3 END FROM s.t WHERE i = 1)
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*\(CASE "i" WHEN 1 THEN 2 WHEN 2 THEN 3 ELSE NULL END\).*
+
+# it is not pushed down if DuckDB compares the operand as different types
+query II
+EXPLAIN SELECT CASE v WHEN 1 THEN 'one' WHEN 'a' THEN 'a' END AS c FROM s.t
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# DuckDB converts the decimals to doubles
+query II
+EXPLAIN SELECT d * 3.14159265358979323846 AS a, i / 1.00000000000000001 AS b FROM s.t WHERE i < 123456789012.345
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
 
 # constants without a representation in SQLite are not pushed down
 query II

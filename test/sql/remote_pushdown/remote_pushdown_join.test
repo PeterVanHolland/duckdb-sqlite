@@ -33,6 +33,12 @@ FROM sqlite_query(l, 'INSERT INTO b VALUES (1, ''uno''), (3, ''tres''), (3, ''dr
 statement ok
 FROM sqlite_query(l, 'INSERT INTO c VALUES (10, 1), (20, 4), (30, NULL)')
 
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE codes(j TEXT, i DOUBLE)')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO codes VALUES (''10'', 7), (''19.5'', 4)')
+
 # the results are the same with and without remote pushdown
 foreach db l s
 
@@ -100,6 +106,18 @@ query II
 SELECT i, v FROM {db}.a NATURAL JOIN {db}.c ORDER BY 1
 ----
 1	one
+
+# DuckDB converts the columns of a USING or NATURAL join to one type
+query IR
+SELECT c.i, codes.i FROM {db}.c JOIN {db}.codes USING (j) ORDER BY 1
+----
+1	7.0
+4	4.0
+
+query I
+SELECT i FROM {db}.c NATURAL JOIN {db}.codes
+----
+4
 
 query III
 SELECT * FROM {db}.a SEMI JOIN {db}.b ON a.i = b.i ORDER BY i
@@ -377,6 +395,11 @@ EXPLAIN SELECT i, b.w FROM s.a FULL JOIN s.b USING (i)
 ----
 physical_plan	<REGEX>:(?s).*Sqlite Query.*FROM \("a" FULL JOIN "b" USING \("i"\)\).*
 
+query II
+EXPLAIN SELECT c.j, codes.j FROM s.c JOIN s.codes USING (i)
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*INNER JOIN.*USING \("i"\).*
+
 # USING / NATURAL joins coalesce the join columns of a star expansion - which SQLite does not do for outer joins
 query II
 EXPLAIN SELECT * FROM s.a LEFT JOIN s.b USING (i)
@@ -414,7 +437,7 @@ CREATE VIEW s.rj AS SELECT a.v, b.w FROM s.a RIGHT JOIN s.b ON a.i = b.i
 query I
 SELECT * FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''rj''')
 ----
-CREATE VIEW "rj" AS SELECT "a"."v", "b"."w" FROM ("a" RIGHT JOIN "b" ON ("a"."i" = "b"."i"))
+CREATE VIEW "rj" AS SELECT "a"."v", "b"."w" FROM ("a" RIGHT JOIN "b" ON ("a"."i" = "b"."i")) /* DuckDB */
 
 foreach db l s
 
@@ -436,7 +459,7 @@ CREATE VIEW s.fj AS SELECT a.v, b.w FROM s.a FULL JOIN s.b ON a.i = b.i
 query I
 SELECT * FROM sqlite_query(s, 'SELECT sql FROM sqlite_master WHERE name = ''fj''')
 ----
-CREATE VIEW "fj" AS SELECT "a"."v", "b"."w" FROM ("a" FULL JOIN "b" ON ("a"."i" = "b"."i"))
+CREATE VIEW "fj" AS SELECT "a"."v", "b"."w" FROM ("a" FULL JOIN "b" ON ("a"."i" = "b"."i")) /* DuckDB */
 
 foreach db l s
 

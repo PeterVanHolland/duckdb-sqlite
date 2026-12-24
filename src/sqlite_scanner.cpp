@@ -450,7 +450,7 @@ static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChu
 				auto col = int(col_idx);
 				if (bind_data.typed_result) {
 					if (bind_data.check_integers && out_vec.GetType().IsIntegral() &&
-					    sqlite_column_type == SQLITE_FLOAT &&
+					    sqlite_column_type != SQLITE_INTEGER &&
 					    std::trunc(sqlite3_column_double(raw, col)) != sqlite3_column_double(raw, col)) {
 						stmt.CheckTypeMatches(bind_data, sqlite_column_type, SQLITE_INTEGER, col_idx);
 					}

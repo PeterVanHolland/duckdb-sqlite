@@ -17,6 +17,16 @@ SQLiteTableEntry::SQLiteTableEntry(Catalog &catalog, SchemaCatalogEntry &schema,
       columns(std::move(info.columns)) {
 }
 
+void SQLiteTableEntry::LoadPushdownInfo(SQLiteDB &db) {
+	if (has_pushdown_info) {
+		return;
+	}
+	auto &table_name = name.GetIdentifierName();
+	binary_collation = db.GetBinaryCollation(table_name, columns);
+	real_affinity = db.GetRealAffinity(table_name, columns);
+	has_pushdown_info = true;
+}
+
 void SQLiteTableEntry::LoadIndexes(ClientContext &context) {
 	if (indexes_loaded) {
 		return;

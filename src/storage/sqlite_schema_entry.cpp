@@ -214,6 +214,7 @@ string GetCreateViewSQL(CreateViewInfo &info) {
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    *sqlite_query->node, [](unique_ptr<ParsedExpression> &child) { RewriteDuckDBOperatorsForSQLite(*child); });
 	sql += sqlite_query->ToString();
+	sql += DUCKDB_VIEW_COMMENT;
 	return sql;
 }
 
