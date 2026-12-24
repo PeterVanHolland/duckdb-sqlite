@@ -283,6 +283,7 @@ Known differences to executing the query in DuckDB:
 * Duplicate result column names are made unique (e.g. `i` and `i_1`), like for the result of a subquery.
 * Pushed down queries require a database that uses the UTF-8 encoding.
 * Queries that use a `TIME` column are not pushed down, they are executed in DuckDB.
+* A window frame `RANGE BETWEEN <offset> PRECEDING / FOLLOWING` is only pushed down when its `ORDER BY` key and its offsets have integer types of at most 64 bits: SQLite computes the bounds of the frame with other operations than DuckDB, which can select other rows in floating point arithmetic. Other queries with such a frame are executed in DuckDB (a statement that needs remote pushdown, e.g. with `RETURNING`, raises an error). A pushed down frame does not raise DuckDB's overflow error when the key plus or minus the offset leaves the range of the integer type that DuckDB computes the bound in.
 * Queries are not pushed down when `default_collation` is set, and `CREATE TABLE ... AS` raises an error then.
 
 ## Building & Loading the Extension
