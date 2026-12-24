@@ -2,6 +2,7 @@
 
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/time.hpp"
@@ -40,6 +41,22 @@ string SQLiteUtils::SanitizeString(const string &table_name) {
 
 string SQLiteUtils::SanitizeIdentifier(const string &table_name) {
 	return StringUtil::Replace(table_name, "\"", "\"\"");
+}
+
+void SQLiteUtils::VerifyName(const string &name, const string &kind, const string &location) {
+	if (Value::StringIsValid(name)) {
+		return;
+	}
+	throw InvalidInputException("The %s name \"%s\" in %s is not valid UTF-8", kind, Blob::ToString(string_t(name)),
+	                            location);
+}
+
+void SQLiteUtils::VerifyDefinition(const string &sql, const string &kind, const string &name) {
+	if (Value::StringIsValid(sql)) {
+		return;
+	}
+	throw InvalidInputException("The definition of the %s \"%s\" in the SQLite database is not valid UTF-8", kind,
+	                            name);
 }
 
 LogicalType SQLiteUtils::ToSQLiteType(const LogicalType &input) {
