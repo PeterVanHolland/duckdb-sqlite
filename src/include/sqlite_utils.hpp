@@ -22,6 +22,22 @@ struct SQLiteValue {
 	idx_t size = 0;
 };
 
+//! Holds the mutex of a SQLite handle, the error text of a handle belongs to the last call of any thread
+class SQLiteHandleLock {
+public:
+	explicit SQLiteHandleLock(sqlite3 *db) : mutex(sqlite3_db_mutex(db)) {
+		sqlite3_mutex_enter(mutex);
+	}
+	~SQLiteHandleLock() {
+		sqlite3_mutex_leave(mutex);
+	}
+	SQLiteHandleLock(const SQLiteHandleLock &) = delete;
+	SQLiteHandleLock &operator=(const SQLiteHandleLock &) = delete;
+
+private:
+	sqlite3_mutex *mutex;
+};
+
 class SQLiteUtils {
 public:
 	static void Check(int rc, sqlite3 *db);

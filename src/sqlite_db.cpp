@@ -9,6 +9,7 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
+#include "dbconnector/defer.hpp"
 #include "sqlite_db.hpp"
 #include "sqlite_stmt.hpp"
 #include "sqlite_duckdb_vfs_cache.hpp"
@@ -216,13 +217,17 @@ void SQLiteDB::VerifyCanAccessLocalFile(ClientContext &context, const string &pa
 	}
 }
 
-bool SQLiteDB::TryPrepare(const string &query, SQLiteStatement &stmt) {
+bool SQLiteDB::TryPrepare(const string &query, SQLiteStatement &stmt, optional_ptr<string> error) {
 	stmt.db = db;
 	if (debug_sqlite_print_queries) {
 		Printer::Print(query + "\n");
 	}
+	SQLiteHandleLock lock(db);
 	auto rc = sqlite3_prepare_v2(db, query.c_str(), -1, &stmt.stmt, nullptr);
 	if (rc != SQLITE_OK) {
+		if (error) {
+			*error = sqlite3_errmsg(db);
+		}
 		return false;
 	}
 	return true;
@@ -236,10 +241,7 @@ bool SQLiteDB::TryPrepareStrict(const string &query, string &error) {
 	sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, 0, nullptr);
 	sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DDL, 0, nullptr);
 	SQLiteStatement stmt;
-	bool success = TryPrepare(query, stmt);
-	if (!success) {
-		error = sqlite3_errmsg(db);
-	}
+	bool success = TryPrepare(query, stmt, error);
 	stmt.Close();
 	sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, dqs_dml, nullptr);
 	sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DDL, dqs_ddl, nullptr);
@@ -248,11 +250,11 @@ bool SQLiteDB::TryPrepareStrict(const string &query, string &error) {
 
 SQLiteStatement SQLiteDB::Prepare(const string &query) {
 	SQLiteStatement stmt;
-	if (!TryPrepare(query, stmt)) {
+	string error;
+	if (!TryPrepare(query, stmt, error)) {
 		// the query is not part of the message - it can contain the values of query parameters (e.g. in pushed down
 		// filters), sqlite_debug_show_queries shows it
-		string error = "Failed to prepare query: " + string(sqlite3_errmsg(db));
-		throw std::runtime_error(error);
+		throw std::runtime_error("Failed to prepare query: " + error);
 	}
 	return stmt;
 }
@@ -261,10 +263,11 @@ int64_t SQLiteDB::Execute(const string &query) {
 	if (debug_sqlite_print_queries) {
 		Printer::Print(query + "\n");
 	}
-	auto rc = sqlite3_exec(db, query.c_str(), nullptr, nullptr, nullptr);
+	char *message = nullptr;
+	auto free_message = dbconnector::Defer([&message] { sqlite3_free(message); });
+	auto rc = sqlite3_exec(db, query.c_str(), nullptr, nullptr, &message);
 	if (rc != SQLITE_OK) {
-		string error = "Failed to execute query: " + string(sqlite3_errmsg(db));
-		throw std::runtime_error(error);
+		throw std::runtime_error("Failed to execute query: " + string(message ? message : sqlite3_errstr(rc)));
 	}
 	return static_cast<int64_t>(sqlite3_changes64(db));
 }

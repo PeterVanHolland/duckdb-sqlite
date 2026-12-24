@@ -36,6 +36,9 @@ int SQLiteStatement::Step() {
 	if (rc == SQLITE_DONE) {
 		return false;
 	}
+	// a reset puts the error of a statement that has run back into the handle
+	SQLiteHandleLock lock(db);
+	sqlite3_reset(stmt);
 	throw std::runtime_error(string(sqlite3_errmsg(db)));
 }
 int SQLiteStatement::GetType(idx_t col) {

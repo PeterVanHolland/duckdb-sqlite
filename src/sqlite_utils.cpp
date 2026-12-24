@@ -13,7 +13,8 @@ namespace duckdb {
 
 void SQLiteUtils::Check(int rc, sqlite3 *db) {
 	if (rc != SQLITE_OK) {
-		throw std::runtime_error(string(sqlite3_errmsg(db)));
+		// the text of the code, another thread can have changed the text of the handle since the call
+		throw std::runtime_error(string(sqlite3_errstr(rc)));
 	}
 }
 
