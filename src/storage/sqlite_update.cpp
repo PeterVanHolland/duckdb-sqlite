@@ -19,10 +19,13 @@ SQLiteUpdate::SQLiteUpdate(PhysicalPlan &physical_plan, LogicalOperator &op, Tab
 //===--------------------------------------------------------------------===//
 class SQLiteUpdateGlobalState : public GlobalSinkState {
 public:
-	explicit SQLiteUpdateGlobalState(SQLiteTableEntry &table) : table(table), update_count(0) {
+	SQLiteUpdateGlobalState(SQLiteTableEntry &table, SQLiteTransaction &transaction)
+	    : table(table), transaction(transaction), table_name(table.name.GetIdentifierName()), update_count(0) {
 	}
 
 	SQLiteTableEntry &table;
+	SQLiteTransaction &transaction;
+	string table_name;
 	SQLiteStatement statement;
 	idx_t update_count;
 };
@@ -47,9 +50,9 @@ unique_ptr<GlobalSinkState> SQLiteUpdate::GetGlobalSinkState(ClientContext &cont
 	auto &sqlite_table = table.Cast<SQLiteTableEntry>();
 
 	auto &transaction = SQLiteTransaction::Get(context, sqlite_table.catalog);
-	auto result = make_uniq<SQLiteUpdateGlobalState>(sqlite_table);
-	auto &db = transaction.GetDB();
-	auto rowid_name = db.GetRowIdName(sqlite_table.name.GetIdentifierName());
+	auto result = make_uniq<SQLiteUpdateGlobalState>(sqlite_table, transaction);
+	auto &db = transaction.GetDB(context);
+	auto rowid_name = sqlite_table.GetWriteRowIdName(db);
 	result->statement = db.Prepare(GetUpdateSQL(sqlite_table, columns, rowid_name));
 	return std::move(result);
 }
@@ -86,6 +89,7 @@ SinkResultType SQLiteUpdate::Sink(ExecutionContext &context, DataChunk &chunk, O
 SourceResultType SQLiteUpdate::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                                OperatorSourceInput &input) const {
 	auto &insert_gstate = sink_state->Cast<SQLiteUpdateGlobalState>();
+	insert_gstate.transaction.ClearRowIdInfo(insert_gstate.table_name);
 	chunk.SetChildCardinality(1);
 	chunk.data[0].SetValue(0, Value::BIGINT(insert_gstate.update_count));
 	FlatVector::SetSize(chunk.data[0], count_t(1));
@@ -109,6 +113,8 @@ InsertionOrderPreservingMap<string> SQLiteUpdate::ParamsToString() const {
 //===--------------------------------------------------------------------===//
 // Plan
 //===--------------------------------------------------------------------===//
+PhysicalOperator &AddCastToSQLiteTypes(ClientContext &context, PhysicalPlanGenerator &planner, PhysicalOperator &plan);
+
 PhysicalOperator &SQLiteCatalog::PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner, LogicalUpdate &op,
                                             PhysicalOperator &plan) {
 	if (op.return_chunk) {
@@ -119,8 +125,10 @@ PhysicalOperator &SQLiteCatalog::PlanUpdate(ClientContext &context, PhysicalPlan
 			throw BinderException("SET DEFAULT is not yet supported for updates of a SQLite table");
 		}
 	}
+	// the values are bound as the types SQLite stores (e.g. dates as strings)
+	auto &inner_plan = AddCastToSQLiteTypes(context, planner, plan);
 	auto &update = planner.Make<SQLiteUpdate>(op, op.table, std::move(op.columns));
-	update.children.push_back(plan);
+	update.children.push_back(inner_plan);
 	return update;
 }
 

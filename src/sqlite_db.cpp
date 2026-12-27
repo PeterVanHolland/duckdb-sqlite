@@ -12,6 +12,7 @@
 #include "sqlite_db.hpp"
 #include "sqlite_stmt.hpp"
 #include "sqlite_duckdb_vfs_cache.hpp"
+#include "sqlite_functions.hpp"
 #include "sqlite_utils.hpp"
 
 namespace duckdb {
@@ -132,6 +133,10 @@ SQLiteDB SQLiteDB::OpenLocal(const string &path, const SQLiteOpenOptions &option
 	if (rc != SQLITE_OK) {
 		throw std::runtime_error("Unable to open database \"" + path + "\": " + string(sqlite3_errstr(rc)));
 	}
+	if (options.remote_pushdown) {
+		// the functions are only used by the queries that remote pushdown generates
+		SQLiteFunctions::Register(result.db);
+	}
 
 	ApplyBusyTimeout(result.db, options);
 
@@ -164,6 +169,10 @@ SQLiteDB SQLiteDB::OpenWithVFS(const string &path, const SQLiteOpenOptions &opti
 	auto rc = sqlite3_open_v2(path.c_str(), &result.db, flags, vfs_name.c_str());
 	if (rc != SQLITE_OK) {
 		HandleOpenError(path, rc, &context);
+	}
+	if (options.remote_pushdown) {
+		// the functions are only used by the queries that remote pushdown generates
+		SQLiteFunctions::Register(result.db);
 	}
 
 	ApplyBusyTimeout(result.db, options);
@@ -201,7 +210,7 @@ void SQLiteDB::VerifyCanAccessLocalFile(ClientContext &context, const string &pa
 		return;
 	}
 	// native SQLite opens local files itself, so check the file access settings of DuckDB here
-	if (!DBConfig::GetConfig(context).CanAccessFile(path, FileType::FILE_TYPE_REGULAR)) {
+	if (!DBConfig::GetConfig(context).CanAccessFile(context.GetContext(), path, FileType::FILE_TYPE_REGULAR)) {
 		throw PermissionException("Cannot access file \"%s\" - file system operations are disabled by configuration",
 		                          path);
 	}
@@ -219,10 +228,30 @@ bool SQLiteDB::TryPrepare(const string &query, SQLiteStatement &stmt) {
 	return true;
 }
 
+bool SQLiteDB::TryPrepareStrict(const string &query, string &error) {
+	int dqs_dml = 0;
+	int dqs_ddl = 0;
+	sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, -1, &dqs_dml);
+	sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DDL, -1, &dqs_ddl);
+	sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, 0, nullptr);
+	sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DDL, 0, nullptr);
+	SQLiteStatement stmt;
+	bool success = TryPrepare(query, stmt);
+	if (!success) {
+		error = sqlite3_errmsg(db);
+	}
+	stmt.Close();
+	sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, dqs_dml, nullptr);
+	sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DDL, dqs_ddl, nullptr);
+	return success;
+}
+
 SQLiteStatement SQLiteDB::Prepare(const string &query) {
 	SQLiteStatement stmt;
 	if (!TryPrepare(query, stmt)) {
-		string error = "Failed to prepare query \"" + query + "\": " + string(sqlite3_errmsg(db));
+		// the query is not part of the message - it can contain the values of query parameters (e.g. in pushed down
+		// filters), sqlite_debug_show_queries shows it
+		string error = "Failed to prepare query: " + string(sqlite3_errmsg(db));
 		throw std::runtime_error(error);
 	}
 	return stmt;
@@ -234,7 +263,7 @@ int64_t SQLiteDB::Execute(const string &query) {
 	}
 	auto rc = sqlite3_exec(db, query.c_str(), nullptr, nullptr, nullptr);
 	if (rc != SQLITE_OK) {
-		string error = "Failed to execute query \"" + query + "\": " + string(sqlite3_errmsg(db));
+		string error = "Failed to execute query: " + string(sqlite3_errmsg(db));
 		throw std::runtime_error(error);
 	}
 	return static_cast<int64_t>(sqlite3_changes64(db));
@@ -272,8 +301,9 @@ vector<string> SQLiteDB::GetTables() {
 
 CatalogType SQLiteDB::GetEntryType(const string &name) {
 	SQLiteStatement stmt;
-	stmt = Prepare(StringUtil::Format("SELECT type FROM sqlite_master WHERE lower(name)=lower('%s');",
-	                                  SQLiteUtils::SanitizeString(name)));
+	stmt =
+	    Prepare(StringUtil::Format("SELECT type FROM sqlite_master WHERE type<>'trigger' AND lower(name)=lower('%s');",
+	                               SQLiteUtils::SanitizeString(name)));
 	while (stmt.Step()) {
 		auto type = stmt.GetValue<string>(0);
 		if (type == "table") {
@@ -291,8 +321,9 @@ CatalogType SQLiteDB::GetEntryType(const string &name) {
 
 void SQLiteDB::GetIndexInfo(const string &index_name, string &sql, string &table_name) {
 	SQLiteStatement stmt;
-	stmt = Prepare(StringUtil::Format("SELECT tbl_name, sql FROM sqlite_master WHERE lower(name)=lower('%s');",
-	                                  SQLiteUtils::SanitizeString(index_name)));
+	stmt = Prepare(
+	    StringUtil::Format("SELECT tbl_name, sql FROM sqlite_master WHERE type='index' AND lower(name)=lower('%s');",
+	                       SQLiteUtils::SanitizeString(index_name)));
 	while (stmt.Step()) {
 		table_name = stmt.GetValue<string>(0);
 		sql = stmt.GetValue<string>(1);
@@ -301,9 +332,31 @@ void SQLiteDB::GetIndexInfo(const string &index_name, string &sql, string &table
 	throw InternalException("GetViewInfo - index \"%s\" not found", index_name);
 }
 
+bool SQLiteDB::TryGetIndexColumns(const string &index_name, const string &table_name, vector<string> &column_names,
+                                  bool &unique) {
+	SQLiteStatement stmt;
+	stmt = Prepare(StringUtil::Format(
+	    "SELECT \"unique\" FROM pragma_index_list('%s') WHERE NOT partial AND lower(name)=lower('%s')",
+	    SQLiteUtils::SanitizeString(table_name), SQLiteUtils::SanitizeString(index_name)));
+	if (!stmt.Step()) {
+		return false;
+	}
+	unique = stmt.GetValue<int>(0) != 0;
+	stmt = Prepare(StringUtil::Format("SELECT name FROM pragma_index_info('%s') ORDER BY seqno",
+	                                  SQLiteUtils::SanitizeString(index_name)));
+	while (stmt.Step()) {
+		if (stmt.GetType(0) != SQLITE_TEXT) {
+			// an expression or the row id
+			return false;
+		}
+		column_names.push_back(stmt.GetValue<string>(0));
+	}
+	return !column_names.empty();
+}
+
 void SQLiteDB::GetViewInfo(const string &view_name, string &sql) {
 	SQLiteStatement stmt;
-	stmt = Prepare(StringUtil::Format("SELECT sql FROM sqlite_master WHERE lower(name)=lower('%s');",
+	stmt = Prepare(StringUtil::Format("SELECT sql FROM sqlite_master WHERE type='view' AND lower(name)=lower('%s');",
 	                                  SQLiteUtils::SanitizeString(view_name)));
 	while (stmt.Step()) {
 		sql = stmt.GetValue<string>(0);
@@ -356,23 +409,56 @@ static unique_ptr<ParsedExpression> ParseSQLiteDefault(const string &default_val
 	return std::move(expr);
 }
 
-void SQLiteDB::GetTableInfo(const string &table_name, ColumnList &columns, vector<unique_ptr<Constraint>> &constraints,
-                            bool all_varchar, vector<bool> &utf8_text_affinity) {
+static bool FindRowIdName(const vector<string> &column_names, string &rowid_name) {
+	for (auto candidate : {"rowid", "_rowid_", "oid"}) {
+		bool hidden = false;
+		for (auto &column_name : column_names) {
+			if (StringUtil::CIEquals(column_name, candidate)) {
+				hidden = true;
+				break;
+			}
+		}
+		if (!hidden) {
+			rowid_name = candidate;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool SQLiteDB::IsUTF8() {
+	auto stmt = Prepare("PRAGMA encoding");
+	return stmt.Step() && stmt.GetValue<string>(0) == "UTF-8";
+}
+
+void SQLiteDB::GetTableInfo(const string &table_name, bool utf8, ColumnList &columns,
+                            vector<unique_ptr<Constraint>> &constraints, bool all_varchar,
+                            vector<bool> &utf8_text_affinity, SQLiteTableShape &shape) {
 	SQLiteStatement stmt;
 
 	idx_t primary_key_index = idx_t(-1);
 	vector<Identifier> primary_keys;
+	string primary_key_type;
 
 	bool found = false;
 	utf8_text_affinity.clear();
+	shape = SQLiteTableShape();
+	vector<string> all_column_names;
 
-	stmt = Prepare("PRAGMA encoding");
-	bool utf8 = stmt.Step() && stmt.GetValue<string>(0) == "UTF-8";
-
-	stmt = Prepare(StringUtil::Format("PRAGMA table_info('%s')", SQLiteUtils::SanitizeString(table_name)));
+	// table_xinfo also lists the hidden (e.g. generated) columns: DuckDB does not read them, but they hide row id names
+	stmt = Prepare(StringUtil::Format("PRAGMA table_xinfo('%s')", SQLiteUtils::SanitizeString(table_name)));
 	while (stmt.Step()) {
-		auto cid = stmt.GetValue<int>(0);
 		auto sqlite_colname = stmt.GetValue<string>(1);
+		all_column_names.push_back(sqlite_colname);
+		// cid, name, type, notnull, dflt_value, pk, hidden (2 and 3 are generated columns)
+		auto hidden = stmt.GetValue<int>(6);
+		if (hidden == 2 || hidden == 3) {
+			shape.generated_columns = true;
+		}
+		if (hidden) {
+			continue;
+		}
+		auto cid = columns.LogicalColumnCount();
 		auto sqlite_type = StringUtil::Lower(stmt.GetValue<string>(2));
 		auto not_null = stmt.GetValue<int>(3);
 		auto default_value = stmt.GetValue<string>(4);
@@ -384,6 +470,7 @@ void SQLiteDB::GetTableInfo(const string &table_name, ColumnList &columns, vecto
 		if (pk) {
 			primary_key_index = cid;
 			primary_keys.emplace_back(sqlite_colname);
+			primary_key_type = stmt.GetValue<string>(2);
 		}
 		ColumnDefinition column(Identifier(std::move(sqlite_colname)), std::move(column_type));
 		if (!default_value.empty()) {
@@ -401,6 +488,10 @@ void SQLiteDB::GetTableInfo(const string &table_name, ColumnList &columns, vecto
 	if (!found) {
 		throw InternalException("GetTableInfo - table \"%s\" not found", table_name);
 	}
+	if (primary_keys.size() == 1 && StringUtil::CIEquals(primary_key_type, "INTEGER")) {
+		// an INTEGER PRIMARY KEY is an alias of the row id
+		shape.integer_primary_key = primary_keys[0].GetIdentifierName();
+	}
 	if (!primary_keys.empty()) {
 		auto uc = make_uniq<UniqueConstraint>(std::move(primary_keys), true);
 		if (primary_keys.size() == 1) {
@@ -408,6 +499,77 @@ void SQLiteDB::GetTableInfo(const string &table_name, ColumnList &columns, vecto
 		}
 		constraints.emplace_back(std::move(uc));
 	}
+	FindRowIdName(all_column_names, shape.rowid_name);
+}
+
+case_insensitive_set_t SQLiteDB::GetIndexedColumns(const string &table_name, const SQLiteTableShape &shape,
+                                                   bool &non_binary_unique_key) {
+	case_insensitive_set_t result;
+	non_binary_unique_key = false;
+	if (!shape.rowid_name.empty()) {
+		result.insert(shape.rowid_name);
+	}
+	if (!shape.integer_primary_key.empty()) {
+		result.insert(shape.integer_primary_key);
+	}
+	SQLiteStatement stmt;
+	vector<pair<string, bool>> indexes;
+	stmt = Prepare(StringUtil::Format("PRAGMA index_list(\"%s\")", SQLiteUtils::SanitizeIdentifier(table_name)));
+	while (stmt.Step()) {
+		indexes.emplace_back(stmt.GetValue<string>(1), stmt.GetValue<int>(2) != 0);
+	}
+	for (auto &index : indexes) {
+		// seqno, cid, name, desc, coll, key
+		stmt = Prepare(StringUtil::Format("PRAGMA index_xinfo(\"%s\")", SQLiteUtils::SanitizeIdentifier(index.first)));
+		while (stmt.Step()) {
+			if (stmt.GetValue<int>(5) == 0) {
+				// not a key column of the index (e.g. the row id)
+				continue;
+			}
+			if (stmt.GetValue<int>(0) == 0 && stmt.GetType(2) == SQLITE_TEXT) {
+				result.insert(stmt.GetValue<string>(2));
+			}
+			if (index.second && stmt.GetType(4) == SQLITE_TEXT &&
+			    !StringUtil::CIEquals(stmt.GetValue<string>(4), "BINARY")) {
+				non_binary_unique_key = true;
+			}
+		}
+	}
+	return result;
+}
+
+vector<bool> SQLiteDB::GetBinaryCollation(const string &table_name, const ColumnList &columns) {
+	vector<bool> result;
+	for (auto &column : columns.Logical()) {
+		const char *collation = nullptr;
+		auto rc =
+		    sqlite3_table_column_metadata(db, "main", table_name.c_str(), column.Name().GetIdentifierName().c_str(),
+		                                  nullptr, &collation, nullptr, nullptr, nullptr);
+		result.push_back(rc == SQLITE_OK && collation && StringUtil::CIEquals(collation, "BINARY"));
+	}
+	return result;
+}
+
+vector<bool> SQLiteDB::GetRealAffinity(const string &table_name, const ColumnList &columns) {
+	vector<bool> result;
+	for (auto &column : columns.Logical()) {
+		const char *declared_type = nullptr;
+		auto rc =
+		    sqlite3_table_column_metadata(db, "main", table_name.c_str(), column.Name().GetIdentifierName().c_str(),
+		                                  &declared_type, nullptr, nullptr, nullptr, nullptr);
+		bool real_affinity = false;
+		if (rc == SQLITE_OK && declared_type) {
+			// https://www.sqlite.org/datatype3.html#determination_of_column_affinity
+			auto type = StringUtil::Lower(declared_type);
+			real_affinity = !StringUtil::Contains(type, "int") && !StringUtil::Contains(type, "char") &&
+			                !StringUtil::Contains(type, "clob") && !StringUtil::Contains(type, "text") &&
+			                !StringUtil::Contains(type, "blob") &&
+			                (StringUtil::Contains(type, "real") || StringUtil::Contains(type, "floa") ||
+			                 StringUtil::Contains(type, "doub"));
+		}
+		result.push_back(real_affinity);
+	}
+	return result;
 }
 
 bool SQLiteDB::ColumnExists(const string &table_name, const string &column_name) {
@@ -431,20 +593,7 @@ bool SQLiteDB::TryGetRowIdName(const string &table_name, string &rowid_name) {
 	while (stmt.Step()) {
 		column_names.push_back(stmt.GetValue<string>(1));
 	}
-	for (auto candidate : {"rowid", "_rowid_", "oid"}) {
-		bool hidden = false;
-		for (auto &column_name : column_names) {
-			if (StringUtil::CIEquals(column_name, candidate)) {
-				hidden = true;
-				break;
-			}
-		}
-		if (!hidden) {
-			rowid_name = candidate;
-			return true;
-		}
-	}
-	return false;
+	return FindRowIdName(column_names, rowid_name);
 }
 
 string SQLiteDB::GetRowIdName(const string &table_name) {
@@ -544,6 +693,10 @@ idx_t SQLiteDB::RunPragma(string pragma_name) {
 
 void SQLiteDB::DebugSetPrintQueries(bool print) {
 	debug_sqlite_print_queries = print;
+}
+
+bool SQLiteDB::DebugPrintQueries() {
+	return debug_sqlite_print_queries;
 }
 
 } // namespace duckdb

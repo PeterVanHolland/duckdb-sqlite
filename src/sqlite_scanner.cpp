@@ -11,6 +11,14 @@
 #include <stdint.h>
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
@@ -57,7 +65,6 @@ struct SqliteGlobalState : public GlobalTableFunctionState {
 
 static unique_ptr<FunctionData> SqliteBind(ClientContext &context, TableFunctionBindInput &input,
                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
-
 	auto result = make_uniq<SqliteBindData>();
 	result->file_name = input.inputs[0].GetValue<string>();
 	result->table_name = input.inputs[1].GetValue<string>();
@@ -72,7 +79,10 @@ static unique_ptr<FunctionData> SqliteBind(ClientContext &context, TableFunction
 	vector<unique_ptr<Constraint>> constraints;
 
 	result->all_varchar = SQLiteUtils::AllVarchar(context);
-	db.GetTableInfo(result->table_name, columns, constraints, result->all_varchar, result->utf8_text_affinity);
+	SQLiteTableShape shape;
+	db.GetTableInfo(result->table_name, db.IsUTF8(), columns, constraints, result->all_varchar,
+	                result->utf8_text_affinity, shape);
+	result->rowid_name = shape.rowid_name;
 	for (auto &column : columns.Logical()) {
 		names.emplace_back(column.GetName());
 		return_types.push_back(column.GetType());
@@ -82,7 +92,6 @@ static unique_ptr<FunctionData> SqliteBind(ClientContext &context, TableFunction
 		throw std::runtime_error("no columns for table " + result->table_name);
 	}
 
-	db.TryGetRowIdName(result->table_name, result->rowid_name);
 	if (!db.GetRowIdInfo(result->table_name, result->rowid_name, result->row_id_info)) {
 		result->rows_per_group = optional_idx();
 	}
@@ -112,7 +121,8 @@ static string SqliteGetScanSQL(const SqliteBindData &bind_data, const vector<col
 		return bind_data.rowid_name;
 	});
 
-	auto sql = StringUtil::Format("SELECT %s FROM \"%s\"", col_names, SQLiteUtils::SanitizeIdentifier(bind_data.table_name));
+	auto sql =
+	    StringUtil::Format("SELECT %s FROM \"%s\"", col_names, SQLiteUtils::SanitizeIdentifier(bind_data.table_name));
 	vector<string> conditions;
 	if (bind_data.rows_per_group.IsValid()) {
 		conditions.push_back(bind_data.rowid_name + " BETWEEN ? AND ?");
@@ -150,6 +160,11 @@ static void SqliteInitInternal(ClientContext &context, const SqliteBindData &bin
 	}
 	string sql = SqliteGetScanSQL(bind_data, local_state.column_ids, local_state.filter_condition);
 	SqlitePrepareStatement(local_state, sql);
+	if (bind_data.typed_result && local_state.stmt.GetColumnCount() != bind_data.types.size()) {
+		// sqlite_query with column_types does not prepare the query when it is bound
+		throw InvalidInputException("The query returns %llu columns, but %llu column_types were specified",
+		                            local_state.stmt.GetColumnCount(), bind_data.types.size());
+	}
 
 	idx_t param_idx = 0;
 	for (; param_idx < bind_data.params.size(); param_idx++) {
@@ -244,7 +259,7 @@ SqliteInitLocalState(ExecutionContext &context, TableFunctionInitInput &input, G
 	if (!bind_data.catalog_name.empty()) {
 		auto attached_catalog = SQLiteCatalog::Lookup(context.client, bind_data.catalog_name);
 		SQLiteCatalog &catalog = attached_catalog.Get<SQLiteCatalog>();
-		result->db = &SQLiteTransaction::Get(context.client, catalog).GetDB();
+		result->db = &SQLiteTransaction::Get(context.client, catalog).GetDB(context.client);
 	}
 	if (!SqliteParallelStateNext(context.client, bind_data, *result, gstate)) {
 		result->done = true;
@@ -255,6 +270,21 @@ SqliteInitLocalState(ExecutionContext &context, TableFunctionInitInput &input, G
 static unique_ptr<GlobalTableFunctionState> SqliteInitGlobalState(ClientContext &context,
                                                                   TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->Cast<SqliteBindData>();
+	if (bind_data.modifies_database) {
+		D_ASSERT(!bind_data.catalog_name.empty());
+		auto attached_catalog = SQLiteCatalog::Lookup(context, bind_data.catalog_name);
+		auto &transaction = SQLiteTransaction::Get(context, attached_catalog.Get<SQLiteCatalog>());
+		if (!bind_data.preliminary_queries.empty()) {
+			for (auto &query : bind_data.preliminary_queries) {
+				transaction.GetDB(context).Execute(query);
+			}
+			if (bind_data.clear_catalog_cache) {
+				transaction.ClearCatalogCache();
+			}
+		}
+		// the statements of the transaction that are bound after this one read the row id ranges again
+		transaction.ClearRowIdInfo();
+	}
 	auto result = make_uniq<SqliteGlobalState>(SqliteMaxThreads(context, input.bind_data.get()));
 	result->position = 0;
 	if (bind_data.rows_per_group.IsValid()) {
@@ -274,6 +304,49 @@ static timestamp_t ConvertTimestampInteger(sqlite3_stmt *stmt, int col) {
 static timestamp_t ConvertTimestampFloat(sqlite3_stmt *stmt, int col) {
 	int64_t timestamp_micros = Cast::Operation<double, int64_t>(sqlite3_column_double(stmt, col) * 1000000.0);
 	return Timestamp::FromEpochMicroSeconds(timestamp_micros);
+}
+
+//! Read a value of a typed sqlite_query result - values of other storage classes are converted to the column type
+static void SqliteReadTypedValue(sqlite3_stmt *stmt, int col, int sqlite_column_type, Vector &out_vec, idx_t out_idx) {
+	auto &type = out_vec.GetType();
+	switch (type.id()) {
+	case LogicalTypeId::BIGINT:
+		if (sqlite_column_type == SQLITE_INTEGER) {
+			FlatVector::GetDataMutable<int64_t>(out_vec)[out_idx] = sqlite3_column_int64(stmt, col);
+			return;
+		}
+		break;
+	case LogicalTypeId::DOUBLE:
+		if (sqlite_column_type == SQLITE_INTEGER || sqlite_column_type == SQLITE_FLOAT) {
+			FlatVector::GetDataMutable<double>(out_vec)[out_idx] = sqlite3_column_double(stmt, col);
+			return;
+		}
+		break;
+	case LogicalTypeId::BOOLEAN:
+		if (sqlite_column_type == SQLITE_INTEGER) {
+			FlatVector::GetDataMutable<bool>(out_vec)[out_idx] = sqlite3_column_int64(stmt, col) != 0;
+			return;
+		}
+		break;
+	case LogicalTypeId::VARCHAR:
+		if (sqlite_column_type == SQLITE_TEXT) {
+			FlatVector::GetDataMutable<string_t>(out_vec)[out_idx] = StringVector::AddString(
+			    out_vec, const_char_ptr_cast(sqlite3_column_text(stmt, col)), sqlite3_column_bytes(stmt, col));
+			return;
+		}
+		break;
+	case LogicalTypeId::BLOB:
+		if (sqlite_column_type == SQLITE_BLOB) {
+			FlatVector::GetDataMutable<string_t>(out_vec)[out_idx] = StringVector::AddStringOrBlob(
+			    out_vec, const_char_ptr_cast(sqlite3_column_blob(stmt, col)), sqlite3_column_bytes(stmt, col));
+			return;
+		}
+		break;
+	default:
+		break;
+	}
+	auto value = SQLiteUtils::ToDuckDBValue(SQLiteUtils::ReadColumn(stmt, col), type);
+	out_vec.SetValue(out_idx, value);
 }
 
 static void SqliteApplyFilters(SqliteLocalState &state, DataChunk &output) {
@@ -310,8 +383,23 @@ static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChu
 		auto attached_catalog = SQLiteCatalog::Lookup(context, bind_data.catalog_name);
 		SQLiteCatalog &catalog = attached_catalog.Get<SQLiteCatalog>();
 		auto &transaction = SQLiteTransaction::Get(context, catalog);
-		auto &con = transaction.GetDB();
-		int64_t affected_rows = con.Execute(bind_data.sql);
+		auto &con = transaction.GetDB(context);
+		int64_t affected_rows;
+		if (bind_data.params.empty()) {
+			affected_rows = con.Execute(bind_data.sql);
+		} else {
+			// the parameters are bound to a prepared statement
+			auto stmt = con.Prepare(bind_data.sql);
+			for (idx_t param_idx = 0; param_idx < bind_data.params.size(); param_idx++) {
+				stmt.BindParameter(bind_data.params[param_idx], param_idx);
+			}
+			while (stmt.Step()) {
+			}
+			affected_rows = static_cast<int64_t>(sqlite3_changes64(con.db));
+		}
+		if (bind_data.clear_catalog_cache) {
+			transaction.ClearCatalogCache();
+		}
 		int64_t *vec_data = FlatVector::GetDataMutable<int64_t>(output.data[0]);
 		vec_data[0] = affected_rows;
 		state.done = true;
@@ -360,6 +448,10 @@ static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChu
 				// sqlite3_value_*() from a parallel scan; sqlite3_column_*() hold the connection mutex.
 				auto raw = stmt.stmt;
 				auto col = int(col_idx);
+				if (bind_data.typed_result) {
+					SqliteReadTypedValue(raw, col, sqlite_column_type, out_vec, out_idx);
+					continue;
+				}
 				switch (out_vec.GetType().id()) {
 				case LogicalTypeId::BIGINT:
 					stmt.CheckTypeMatches(bind_data, sqlite_column_type, SQLITE_INTEGER, col_idx);
@@ -380,10 +472,11 @@ static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChu
 						FlatVector::GetDataMutable<date_t>(out_vec)[out_idx] =
 						    Timestamp::GetDate(ConvertTimestampInteger(raw, col));
 					} else if (sqlite_column_type == SQLITE_FLOAT) {
-						FlatVector::GetDataMutable<date_t>(out_vec)[out_idx] = Timestamp::GetDate(ConvertTimestampFloat(raw, col));
-					} else if (sqlite_column_type == SQLITE_TEXT) {
 						FlatVector::GetDataMutable<date_t>(out_vec)[out_idx] =
-						    Date::FromCString((const char *)sqlite3_column_text(raw, col), sqlite3_column_bytes(raw, col));
+						    Timestamp::GetDate(ConvertTimestampFloat(raw, col));
+					} else if (sqlite_column_type == SQLITE_TEXT) {
+						FlatVector::GetDataMutable<date_t>(out_vec)[out_idx] = Date::FromCString(
+						    (const char *)sqlite3_column_text(raw, col), sqlite3_column_bytes(raw, col));
 					} else {
 						throw NotImplementedException("Unimplemented SQLite type for column of type DATE\n* SET "
 						                              "sqlite_all_varchar=true to "
@@ -406,13 +499,18 @@ static void SqliteScan(ClientContext &context, TableFunctionInput &data, DataChu
 						FlatVector::GetDataMutable<timestamp_t>(out_vec)[out_idx] = ConvertTimestampFloat(raw, col);
 					} else if (sqlite_column_type == SQLITE_TEXT) {
 						// ISO-8601
-						FlatVector::GetDataMutable<timestamp_t>(out_vec)[out_idx] =
-						    Timestamp::FromCString((const char *)sqlite3_column_text(raw, col), sqlite3_column_bytes(raw, col));
+						FlatVector::GetDataMutable<timestamp_t>(out_vec)[out_idx] = Timestamp::FromCString(
+						    (const char *)sqlite3_column_text(raw, col), sqlite3_column_bytes(raw, col));
 					} else {
 						throw NotImplementedException("Unimplemented SQLite type for column of type TIMESTAMP\n* SET "
 						                              "sqlite_all_varchar=true to "
 						                              "load all columns as VARCHAR and skip type conversions");
 					}
+					break;
+				case LogicalTypeId::TIME:
+					// SQLite's time() returns HH:MM:SS - numbers are read as seconds since midnight
+					FlatVector::GetDataMutable<dtime_t>(out_vec)[out_idx] =
+					    SQLiteUtils::ToTime(SQLiteUtils::ReadColumn(raw, col));
 					break;
 				case LogicalTypeId::BLOB:
 					FlatVector::GetDataMutable<string_t>(out_vec)[out_idx] = StringVector::AddStringOrBlob(
@@ -459,8 +557,8 @@ SqliteStatistics(ClientContext &context, const FunctionData *bind_data_p,
 }
 */
 
-static void SqliteScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data_p,
-                               const BoundTableFunction &function) {
+static void SqliteScanSerialize(Serializer &serializer, const optional_ptr<const FunctionData> bind_data_p,
+                                const BoundTableFunction &function) {
 	throw NotImplementedException("SqliteScanSerialize");
 }
 
@@ -493,7 +591,6 @@ struct AttachFunctionData : public TableFunctionData {
 
 static unique_ptr<FunctionData> AttachBind(ClientContext &context, TableFunctionBindInput &input,
                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
-
 	auto result = make_uniq<AttachFunctionData>();
 	result->file_name = input.inputs[0].GetValue<string>();
 
@@ -506,6 +603,32 @@ static unique_ptr<FunctionData> AttachBind(ClientContext &context, TableFunction
 	return_types.emplace_back(LogicalType::BOOLEAN);
 	names.emplace_back("Success");
 	return std::move(result);
+}
+
+static void CreateTableView(Connection &con, const string &file_name, const string &table_name, bool overwrite) {
+	// construct the `sqlite_scan(<file>, <table>)` function expression
+	vector<unique_ptr<ParsedExpression>> arguments;
+	arguments.push_back(ConstantExpression::FromValue(Value(file_name)));
+	arguments.push_back(ConstantExpression::FromValue(Value(table_name)));
+	auto scan = make_uniq<TableFunctionRef>();
+	scan->function = make_uniq<FunctionExpression>("sqlite_scan", std::move(arguments));
+	// construct the `SELECT * FROM sqlite_scan(<file>, <table>)` statement
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(make_uniq<StarExpression>());
+	node->from_table = std::move(scan);
+	auto select = make_uniq<SelectStatement>();
+	select->node = std::move(node);
+
+	// construct the `CREATE [OR REPLACE] VIEW AS` statement using the select statement
+	auto info = make_uniq<CreateViewInfo>();
+	info->query = std::move(select);
+	info->temporary = false;
+	info->SetQualifiedName(QualifiedName(Identifier(), Identifier::InvalidSchema(), Identifier(table_name)));
+	info->on_conflict = overwrite ? OnCreateConflict::REPLACE_ON_CONFLICT : OnCreateConflict::ERROR_ON_CONFLICT;
+	auto statement = make_uniq<CreateStatement>();
+	statement->info = std::move(info);
+	// Execute the CREATE VIEW
+	con.Query(std::move(statement))->ThrowIfError("Failed to create view '" + table_name + "': ");
 }
 
 static void AttachFunction(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
@@ -521,8 +644,7 @@ static void AttachFunction(ClientContext &context, TableFunctionInput &data_p, D
 	{
 		auto tables = db.GetTables();
 		for (auto &table_name : tables) {
-			dconn.TableFunction("sqlite_scan", {Value(data.file_name), Value(table_name)})
-			    ->CreateView(Identifier(table_name), data.overwrite, false);
+			CreateTableView(dconn, data.file_name, table_name, data.overwrite);
 		}
 	}
 	{

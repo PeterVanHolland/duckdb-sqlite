@@ -1,4 +1,5 @@
 #include "sqlite_filter_pushdown.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -22,7 +23,7 @@ using dbconnector::table_scan::FilterUtil;
 
 static string WriteDistinctFrom(ExpressionType distinct_type, const string &column_name,
                                 const string &constant_string) {
-	// IS [NOT] DISTINCT FROM needs SQLite 3.39, IS and IS NOT compare in the same way
+	// IS and IS NOT are the comparisons of SQLite that treat NULL as a value, the same as IS [NOT] DISTINCT FROM
 	switch (distinct_type) {
 	case ExpressionType::COMPARE_DISTINCT_FROM:
 		return StringUtil::Format("%s IS NOT %s", column_name, constant_string);
@@ -108,7 +109,10 @@ static bool CanPushColumn(const SqliteBindData &bind_data, column_t column_id) {
 	}
 }
 
-bool SQLiteFilterPushdown::CanPushExpressionDown(ClientContext &, const LogicalGet &, Expression &expr) {
+bool SQLiteFilterPushdown::CanPushExpressionDown(ClientContext &, const LogicalGet &get, Expression &expr) {
+	if (!get.GetExpressionColumn(expr).IsValid()) {
+		return false;
+	}
 	auto config = CreateSQLiteConfig();
 	return !HasNulByteConstant(expr) && !FilterPushdown::TransformFilterExpression(config, "dummy", expr).empty();
 }
@@ -121,7 +125,7 @@ string SQLiteFilterPushdown::TransformFilters(ClientContext &context, const Sqli
 	}
 	auto config = CreateSQLiteConfig();
 	vector<string> conditions;
-	for (auto &entry : *filters) {
+	for (auto &entry : filters->ColumnFilters()) {
 		auto column_index = entry.GetIndex();
 		auto column_id = column_ids[column_index];
 		auto &filter = entry.Filter();

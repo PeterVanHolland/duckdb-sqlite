@@ -5,9 +5,11 @@
 
 #include "sqlite_db.hpp"
 #include "sqlite_duckdb_vfs_cache.hpp"
+#include "sqlite_ducklake_profile.hpp"
 #include "sqlite_scanner.hpp"
 #include "sqlite_storage.hpp"
 #include "sqlite_scanner_extension.hpp"
+#include "storage/sqlite_copy_database.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -61,8 +63,15 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "handle does not checkpoint and remove the WAL every time. Read when the database is attached",
 	    LogicalType::BOOLEAN, Value::BOOLEAN(false));
 
+	config.AddExtensionOption("sqlite_enable_remote_pushdown",
+	                          "Whether or not to push down whole queries and statements into SQLite for newly "
+	                          "attached databases. Read when the database is attached",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+
 	StorageExtension::Register(config, "sqlite_scanner", make_shared_ptr<SQLiteStorageExtension>());
 	ExtensionCallback::Register(config, make_shared_ptr<SQLiteVFSCleanupCallback>());
+	SQLiteCopyDatabase::Register(config);
+	SQLiteDuckLakeProfile::Register(db);
 }
 
 void SqliteScannerExtension::Load(ExtensionLoader &loader) {
