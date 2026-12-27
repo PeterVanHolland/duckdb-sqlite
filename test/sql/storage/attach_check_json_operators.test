@@ -1,0 +1,31 @@
+# name: test/sql/storage/attach_check_json_operators.test
+# description: CHECK constraints with the JSON operators, which SQLite has as well
+# group: [storage]
+
+require sqlite_scanner
+
+require json
+
+statement ok
+ATTACH '{TEST_DIR}/attach_check_json_operators.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.j (k INTEGER, s VARCHAR, CHECK ((s ->> 'a') = 'b'), CHECK ((s -> 'c') IS NULL))
+
+query I
+SELECT sql FROM sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name = ''j''')
+----
+CREATE TABLE j(k BIGINT, s VARCHAR, CHECK(((s ->> 'a') = 'b')), CHECK(((s -> 'c') IS NULL)))
+
+statement ok
+INSERT INTO s.j VALUES (1, '{"a": "b"}')
+
+statement error
+INSERT INTO s.j VALUES (2, '{"a": "x"}')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO s.j VALUES (3, '{"a": "b", "c": 1}')
+----
+CHECK constraint failed

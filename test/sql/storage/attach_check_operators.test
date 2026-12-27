@@ -1,0 +1,636 @@
+# name: test/sql/storage/attach_check_operators.test
+# description: CHECK constraints with operators that SQLite does not have accept the values that DuckDB accepts
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH ':memory:' AS d
+
+statement ok
+CREATE TYPE check_mood AS ENUM ('ab1', 'xy')
+
+foreach remote_pushdown false true
+
+statement ok
+SET sqlite_enable_remote_pushdown = {remote_pushdown}
+
+statement ok
+ATTACH '{TEST_DIR}/attach_check_operators_{remote_pushdown}.db' AS s (TYPE SQLITE)
+
+# the same tables and rows in SQLite and in DuckDB
+foreach db s d
+
+statement ok
+CREATE TABLE {db}.c_like (k INTEGER, s VARCHAR CHECK (s LIKE 'ab%'))
+
+statement ok
+INSERT INTO {db}.c_like VALUES (1, 'ab1'), (2, NULL), (3, 'ab')
+
+statement error
+INSERT INTO {db}.c_like VALUES (4, 'AB1')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_like VALUES (5, 'xab1')
+----
+CHECK constraint failed
+
+query I
+SELECT k FROM {db}.c_like ORDER BY k
+----
+1
+2
+3
+
+statement ok
+CREATE TABLE {db}.c_not_like (k INTEGER, s VARCHAR CHECK (s NOT LIKE 'ab%'))
+
+statement ok
+INSERT INTO {db}.c_not_like VALUES (1, 'AB1'), (2, NULL), (3, 'xab1')
+
+statement error
+INSERT INTO {db}.c_not_like VALUES (4, 'ab1')
+----
+CHECK constraint failed
+
+statement ok
+CREATE TABLE {db}.c_glob (k INTEGER, s VARCHAR CHECK (s GLOB 'ab*'))
+
+statement ok
+INSERT INTO {db}.c_glob VALUES (1, 'ab1'), (2, NULL)
+
+statement error
+INSERT INTO {db}.c_glob VALUES (3, 'AB1')
+----
+CHECK constraint failed
+
+statement ok
+CREATE TABLE {db}.c_not_glob (k INTEGER, s VARCHAR CHECK (s NOT GLOB 'ab*'))
+
+statement ok
+INSERT INTO {db}.c_not_glob VALUES (1, 'AB1'), (2, NULL)
+
+statement error
+INSERT INTO {db}.c_not_glob VALUES (3, 'ab1')
+----
+CHECK constraint failed
+
+statement ok
+CREATE TABLE {db}.c_div (k INTEGER, s VARCHAR CHECK (k // 2 = 1))
+
+statement ok
+INSERT INTO {db}.c_div VALUES (2, 'a'), (3, 'b'), (NULL, 'c')
+
+statement error
+INSERT INTO {db}.c_div VALUES (4, 'd')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_div VALUES (-3, 'e')
+----
+CHECK constraint failed
+
+# the characters that GLOB reads as a pattern are matched as they are, a _ is one character
+statement ok
+CREATE TABLE {db}.c_special (k INTEGER, s VARCHAR CHECK (s LIKE '*_[?%'))
+
+statement ok
+INSERT INTO {db}.c_special VALUES (1, '*ä[?'), (2, '*x[?yz')
+
+statement error
+INSERT INTO {db}.c_special VALUES (3, 'a*x[?')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_special VALUES (4, '*xy[?')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_special VALUES (5, '*x[y')
+----
+CHECK constraint failed
+
+statement ok
+CREATE TABLE {db}.c_escape (k INTEGER, s VARCHAR CHECK (s LIKE 'ab!%%' ESCAPE '!'))
+
+statement ok
+INSERT INTO {db}.c_escape VALUES (1, 'ab%'), (2, 'ab%c')
+
+statement error
+INSERT INTO {db}.c_escape VALUES (3, 'abc')
+----
+CHECK constraint failed
+
+statement ok
+CREATE TABLE {db}.c_not_escape (k INTEGER, s VARCHAR CHECK (s NOT LIKE 'ab!%%' ESCAPE '!'))
+
+statement ok
+INSERT INTO {db}.c_not_escape VALUES (1, 'abc'), (2, NULL)
+
+statement error
+INSERT INTO {db}.c_not_escape VALUES (3, 'ab%c')
+----
+CHECK constraint failed
+
+statement ok
+CREATE TABLE {db}.c_function (k INTEGER, s VARCHAR,
+	CHECK (NOT_LIKE_ESCAPE(s, 'ab!%%', '!') AND like_escape(s, '_b%', '')))
+
+statement ok
+INSERT INTO {db}.c_function VALUES (1, 'abc'), (2, NULL)
+
+statement error
+INSERT INTO {db}.c_function VALUES (3, 'ab%c')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_function VALUES (3, 'aBc')
+----
+CHECK constraint failed
+
+statement ok
+CREATE TABLE {db}.c_call (k INTEGER, s VARCHAR CHECK ("~~"(s, '%c') AND "//"(k, 2) < 2))
+
+statement ok
+INSERT INTO {db}.c_call VALUES (3, 'abc'), (NULL, NULL)
+
+statement error
+INSERT INTO {db}.c_call VALUES (3, 'abd')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_call VALUES (4, 'abc')
+----
+CHECK constraint failed
+
+# two operators for one column give one condition for its NUL character
+statement ok
+CREATE TABLE {db}.c_tail (k INTEGER, s VARCHAR, t VARCHAR,
+	CHECK (s LIKE 'a%' OR t NOT LIKE 'b%' OR s GLOB '*z'), CHECK (k // 3 = 1 OR k // 2 = 4))
+
+statement ok
+INSERT INTO {db}.c_tail VALUES (3, 'ab', 'b'), (5, 'x', 'c'), (8, 'xz', 'b'), (NULL, NULL, NULL)
+
+statement error
+INSERT INTO {db}.c_tail VALUES (3, 'x', 'b')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_tail VALUES (6, 'ab', 'b')
+----
+CHECK constraint failed
+
+# the types that SQLite stores as integers, and a divisor that is a conversion of a constant
+statement ok
+CREATE TABLE {db}.c_types (k UTINYINT, j BIGINT, CHECK (k // 100 = 2), CHECK (j // CAST(2.6 AS INTEGER) = -2))
+
+statement ok
+INSERT INTO {db}.c_types VALUES (255, -6), (200, -8), (NULL, NULL)
+
+statement error
+INSERT INTO {db}.c_types VALUES (199, -6)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_types VALUES (255, -5)
+----
+CHECK constraint failed
+
+endloop
+
+# GLOB reads a string up to its first NUL character, such a string is refused
+query I
+SELECT unnest(string_split(sql, ', CHECK'))
+FROM sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name LIKE ''c%'' ORDER BY name')
+----
+CREATE TABLE c_call(k BIGINT, s VARCHAR
+(((s GLOB '*c') AND ((k / 2) < 2) AND (instr(s, "char"(0)) = 0))))
+CREATE TABLE c_div(k BIGINT, s VARCHAR
+(((k / 2) = 1)))
+CREATE TABLE c_escape(k BIGINT, s VARCHAR
+(((s GLOB 'ab%*') AND (instr(s, "char"(0)) = 0))))
+CREATE TABLE c_function(k BIGINT, s VARCHAR
+(((s NOT GLOB 'ab%*') AND (s GLOB '?b*') AND (instr(s, "char"(0)) = 0))))
+CREATE TABLE c_glob(k BIGINT, s VARCHAR
+(((s GLOB 'ab*') AND (instr(s, "char"(0)) = 0))))
+CREATE TABLE c_like(k BIGINT, s VARCHAR
+(((s GLOB 'ab*') AND (instr(s, "char"(0)) = 0))))
+CREATE TABLE c_not_escape(k BIGINT, s VARCHAR
+(((NOT (s GLOB 'ab%*')) AND (instr(s, "char"(0)) = 0))))
+CREATE TABLE c_not_glob(k BIGINT, s VARCHAR
+(((NOT (s GLOB 'ab*')) AND (instr(s, "char"(0)) = 0))))
+CREATE TABLE c_not_like(k BIGINT, s VARCHAR
+(((s NOT GLOB 'ab*') AND (instr(s, "char"(0)) = 0))))
+CREATE TABLE c_special(k BIGINT, s VARCHAR
+(((s GLOB '[*]?[[][?]*') AND (instr(s, "char"(0)) = 0))))
+CREATE TABLE c_tail(k BIGINT, s VARCHAR, t VARCHAR
+((((s GLOB 'a*') OR (t NOT GLOB 'b*') OR (s GLOB '*z')) AND (instr(s, "char"(0)) = 0) AND (instr(t, "char"(0)) = 0)))
+((((k / 3) = 1) OR ((k / 2) = 4))))
+CREATE TABLE c_types(k BIGINT, j BIGINT
+(((k / 100) = 2))
+(((j / 3) = -2)))
+
+statement error
+INSERT INTO s.c_like VALUES (6, 'ab' || chr(0) || 'x')
+----
+CHECK constraint failed
+
+# DuckDB accepts this row for its t, the stored constraint refuses the NUL character in s
+statement error
+INSERT INTO s.c_tail VALUES (3, 'x' || chr(0), 'c')
+----
+CHECK constraint failed
+
+statement ok
+CREATE TABLE s.c_nul (k INTEGER, s VARCHAR CHECK (s LIKE 'ab'))
+
+statement error
+INSERT INTO s.c_nul VALUES (1, 'ab' || chr(0) || 'x')
+----
+CHECK constraint failed
+
+# SQLite folds the case of ASCII letters only
+statement error
+CREATE TABLE s.r_ilike (k INTEGER, s VARCHAR CHECK (s ILIKE 'ab%'))
+----
+SQLite tables do not support the constraint CHECK((s ~~* 'ab%')) - SQLite has no ILIKE
+
+statement error
+CREATE TABLE s.r_not_ilike (k INTEGER, s VARCHAR CHECK (s NOT ILIKE 'ab%'))
+----
+SQLite tables do not support the constraint CHECK((s !~~* 'ab%')) - SQLite has no ILIKE
+
+statement error
+CREATE TABLE s.r_ilike_escape (k INTEGER, s VARCHAR CHECK (s ILIKE 'ab!%' ESCAPE '!'))
+----
+SQLite tables do not support the constraint CHECK(ilike_escape(s, 'ab!%', '!')) - SQLite has no ILIKE
+
+statement error
+CREATE TABLE s.r_not_ilike_escape (k INTEGER, s VARCHAR CHECK (not_ilike_escape(s, 'ab!%', '!')))
+----
+SQLite tables do not support the constraint CHECK(not_ilike_escape(s, 'ab!%', '!')) - SQLite has no ILIKE
+
+# a pattern that is not a constant cannot be converted
+statement error
+CREATE TABLE s.r_pattern (k INTEGER, s VARCHAR, t VARCHAR, CHECK (s LIKE t))
+----
+SQLite tables do not support the constraint CHECK((s ~~ t)) - the pattern is not a constant string
+
+statement error
+CREATE TABLE s.r_null_pattern (k INTEGER, s VARCHAR CHECK (s LIKE NULL))
+----
+SQLite tables do not support the constraint CHECK((s ~~ NULL)) - the pattern is not a constant string
+
+statement error
+CREATE TABLE s.r_typed_null_pattern (k INTEGER, s VARCHAR CHECK (s LIKE CAST(NULL AS VARCHAR)))
+----
+SQLite tables do not support the constraint CHECK((s ~~ CAST(NULL AS VARCHAR))) - the pattern is not a constant string
+
+statement error
+CREATE TABLE s.r_glob_pattern (k INTEGER, s VARCHAR, t VARCHAR, CHECK (s GLOB t))
+----
+SQLite tables do not support the constraint CHECK((s ~~~ t)) - the pattern is not a constant string
+
+statement error
+CREATE TABLE s.r_escape (k INTEGER, s VARCHAR, t VARCHAR, CHECK (s LIKE 'ab!%' ESCAPE t))
+----
+SQLite tables do not support the constraint CHECK(like_escape(s, 'ab!%', t)) - the pattern is not a constant string
+
+# classes and escapes of a GLOB pattern are not those of SQLite
+statement error
+CREATE TABLE s.r_glob_class (k INTEGER, s VARCHAR CHECK (s GLOB '[a-c]*'))
+----
+SQLite tables do not support the constraint CHECK((s ~~~ '[a-c]*')) - SQLite matches the pattern differently
+
+statement error
+CREATE TABLE s.r_glob_escape (k INTEGER, s VARCHAR CHECK (s GLOB 'a\*'))
+----
+SQLite tables do not support the constraint CHECK((s ~~~ 'a\*')) - SQLite matches the pattern differently
+
+# DuckDB raises an error for these patterns when it matches a string
+statement error
+CREATE TABLE s.r_like_escape (k INTEGER, s VARCHAR CHECK (s LIKE 'ab!' ESCAPE '!'))
+----
+SQLite tables do not support the constraint CHECK(like_escape(s, 'ab!', '!')) - SQLite matches the pattern differently
+
+statement error
+CREATE TABLE s.r_long_escape (k INTEGER, s VARCHAR CHECK (s LIKE 'ab%' ESCAPE '!!'))
+----
+SQLite tables do not support the constraint CHECK(like_escape(s, 'ab%', '!!')) - SQLite matches the pattern differently
+
+# GLOB knows no collation
+statement error
+CREATE TABLE s.r_collation (k INTEGER, s VARCHAR COLLATE NOCASE CHECK (s LIKE 'ab%'))
+----
+SQLite tables do not support the constraint CHECK((s ~~ 'ab%')) - the string must be a column without a collation
+
+statement error
+CREATE TABLE s.r_glob_collation (k INTEGER, s VARCHAR COLLATE NOCASE CHECK (s GLOB 'ab*'))
+----
+SQLite tables do not support the constraint CHECK((s ~~~ 'ab*')) - the string must be a column without a collation
+
+statement error
+CREATE TABLE s.r_collate (k INTEGER, s VARCHAR CHECK (s COLLATE NOCASE LIKE 'ab%'))
+----
+- the string must be a column without a collation
+
+statement ok
+SET default_collation = 'nocase'
+
+statement error
+CREATE TABLE s.r_default_collation (k INTEGER, s VARCHAR CHECK (s LIKE 'ab%'))
+----
+SQLite tables do not support the constraint CHECK((s ~~ 'ab%')) - the string must be a column without a collation
+
+statement ok
+RESET default_collation
+
+# SQLite computes an expression by its own rules
+statement error
+CREATE TABLE s.r_lower (k INTEGER, s VARCHAR CHECK (lower(s) LIKE 'ab%'))
+----
+SQLite tables do not support the constraint CHECK((lower(s) ~~ 'ab%')) - the string must be a column without a collation
+
+# a macro of the user is no function for SQLite
+statement ok
+CREATE MACRO lower(x) AS x
+
+statement error
+CREATE TABLE s.r_lower_macro (k INTEGER, s VARCHAR CHECK (lower(s) LIKE 'ab%'))
+----
+SQLite tables do not support the constraint CHECK((lower(s) ~~ 'ab%')) - the string must be a column without a collation
+
+statement ok
+DROP MACRO lower
+
+statement error
+CREATE TABLE s.r_enum (k INTEGER, e check_mood CHECK (e LIKE 'ab%'))
+----
+SQLite tables do not support the constraint CHECK((e ~~ 'ab%')) - the string must be a column without a collation
+
+statement error
+CREATE TABLE s.r_null (k INTEGER CHECK (NULL LIKE 'ab%' OR k < 1))
+----
+- the string must be a column without a collation
+
+# SQLite divides integers only, yields NULL for a zero divisor and does not overflow
+statement error
+CREATE TABLE s.r_div_double (k INTEGER, x DOUBLE CHECK (x // 2 = 1))
+----
+CHECK(((x // 2) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+
+statement error
+CREATE TABLE s.r_div_decimal (k INTEGER CHECK (k // 2.5 = 1))
+----
+CHECK(((k // 2.5) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+
+statement error
+CREATE TABLE s.r_div_hugeint (k HUGEINT CHECK (k // 2 = 1))
+----
+CHECK(((k // 2) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+
+statement error
+CREATE TABLE s.r_div_column (k INTEGER, j INTEGER, CHECK (k // j = 1))
+----
+CHECK(((k // j) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+
+statement error
+CREATE TABLE s.r_div_zero (k INTEGER CHECK (k // 0 = 1))
+----
+CHECK(((k // 0) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+
+statement error
+CREATE TABLE s.r_div_minus_one (k INTEGER CHECK (k // -1 = 1))
+----
+CHECK(((k // -1) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+
+statement error
+CREATE TABLE s.r_div_expression (k INTEGER CHECK ((k + 1) // 3 = 1))
+----
+CHECK((((k + 1) // 3) = 1)) - an integer division needs an integer column and a constant divisor other than 0
+
+statement error
+CREATE TABLE s.r_div_struct (v STRUCT(n INTEGER) CHECK (v.n // 2 = 1))
+----
+CHECK(((v.n // 2) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+
+statement ok
+CREATE MACRO same(x) AS x
+
+statement error
+CREATE TABLE s.r_div_macro (k INTEGER CHECK (same(k) // 2 = 1))
+----
+CHECK(((same(k) // 2) = 1)) - an integer division needs an integer column and a constant divisor other than 0
+
+statement ok
+DROP MACRO same
+
+statement error
+CREATE TABLE s.r_div_null (k INTEGER CHECK (NULL // 2 = k))
+----
+CHECK(((NULL // 2) = k)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+
+statement error
+CREATE TABLE s.r_pow (k INTEGER CHECK (k ** 2 < 10))
+----
+SQLite tables do not support the constraint CHECK(((k ** 2) < 10)) - SQLite has no operator **
+
+statement error
+CREATE TABLE s.r_pow2 (k INTEGER CHECK (k ^ 2 < 10))
+----
+SQLite tables do not support the constraint CHECK(((k ^ 2) < 10)) - SQLite has no operator ^
+
+statement error
+CREATE TABLE s.r_starts (k INTEGER, s VARCHAR CHECK (s ^@ 'ab'))
+----
+SQLite tables do not support the constraint CHECK((s ^@ 'ab')) - SQLite has no operator ^@
+
+statement error
+CREATE TABLE s.r_abs (k INTEGER CHECK (@k < 10))
+----
+SQLite tables do not support the constraint CHECK(((@(k)) < 10)) - SQLite has no operator @
+
+# an operator below another one, and the second constraint of a table
+statement error
+CREATE TABLE s.r_nested (k INTEGER, s VARCHAR, CHECK (k < 100), CHECK (length(s) + (k ** 2) // 2 < 10))
+----
+CHECK(((length(s) + ((k ** 2) // 2)) < 10)) - an integer division needs an integer column and a constant divisor
+
+# an argument with a name has no place in an operator
+statement error
+CREATE TABLE s.r_named (k INTEGER, s VARCHAR CHECK (like_escape(s, like_specifier := 'a', escape_character := '!')))
+----
+- a named argument
+
+# a macro of the user takes the place of an operator in DuckDB
+statement ok
+CREATE MACRO "~~"(a, b) AS a = b
+
+statement error
+CREATE TABLE s.r_macro (k INTEGER, s VARCHAR CHECK (s LIKE 'ab%'))
+----
+SQLite tables do not support the constraint CHECK((s ~~ 'ab%')) - ~~ is a macro or a function of the user
+
+statement ok
+DROP MACRO "~~"
+
+statement ok
+CREATE MACRO "//"(a, b) AS a + b
+
+statement error
+CREATE TABLE s.r_div_macro (k INTEGER CHECK (k // 2 = 1))
+----
+SQLite tables do not support the constraint CHECK(((k // 2) = 1)) - // is a macro or a function of the user
+
+statement ok
+DROP MACRO "//"
+
+# a macro with other parameters than the operator
+statement ok
+CREATE MACRO "//"(a) AS a
+
+statement error
+CREATE TABLE s.r_div_macro (k INTEGER CHECK ("//"(k) = 1))
+----
+Binder Error
+
+statement ok
+DROP MACRO "//"
+
+# a table is not replaced by one with a constraint that is not supported
+statement error
+CREATE OR REPLACE TABLE s.c_like (k INTEGER CHECK (k ** 2 < 10))
+----
+SQLite tables do not support the constraint CHECK(((k ** 2) < 10)) - SQLite has no operator **
+
+statement ok
+BEGIN
+
+statement error
+CREATE OR REPLACE TABLE s.c_like (k INTEGER CHECK (k ** 2 < 10))
+----
+SQLite tables do not support the constraint CHECK(((k ** 2) < 10)) - SQLite has no operator **
+
+# the table is still there for the binder
+statement error
+SELECT k FROM s.c_like
+----
+Current transaction is aborted
+
+statement ok
+ROLLBACK
+
+query I
+SELECT k FROM s.c_like ORDER BY k
+----
+1
+2
+3
+
+# nothing is written for a table that exists, as before
+statement ok
+CREATE TABLE IF NOT EXISTS s.c_like (k INTEGER, s VARCHAR, t VARCHAR, CHECK (s LIKE t ESCAPE '!'))
+
+statement error
+INSERT INTO s.c_like VALUES (4, 'xy1')
+----
+CHECK constraint failed
+
+statement error
+CREATE TABLE IF NOT EXISTS s.r_exists (k INTEGER, s VARCHAR, t VARCHAR, CHECK (s LIKE t ESCAPE '!'))
+----
+- the pattern is not a constant string
+
+statement ok
+CREATE VIEW s.c_view AS SELECT k FROM s.c_like
+
+statement ok
+CREATE TABLE IF NOT EXISTS s.c_view (k INTEGER, s VARCHAR, t VARCHAR, CHECK (s LIKE t ESCAPE '!'))
+
+statement ok
+CREATE INDEX c_index ON s.main.c_like (k)
+
+statement error
+CREATE TABLE IF NOT EXISTS s.c_index (k INTEGER, s VARCHAR, t VARCHAR, CHECK (s LIKE t ESCAPE '!'))
+----
+- the pattern is not a constant string
+
+statement error
+CREATE TABLE IF NOT EXISTS s.c_index (k INTEGER)
+----
+there is already an index named c_index
+
+statement ok
+CREATE TABLE IF NOT EXISTS s.c_exists (k INTEGER, s VARCHAR CHECK (s LIKE 'xy%'))
+
+statement error
+INSERT INTO s.c_exists VALUES (1, 'ab1')
+----
+CHECK constraint failed
+
+statement ok
+CREATE OR REPLACE TABLE s.c_like (k INTEGER, s VARCHAR CHECK (s LIKE 'xy%'))
+
+statement ok
+INSERT INTO s.c_like VALUES (4, 'xy1')
+
+statement error
+INSERT INTO s.c_like VALUES (1, 'ab1')
+----
+CHECK constraint failed
+
+query I
+SELECT count(*) FROM sqlite_query('s', 'SELECT name FROM sqlite_master WHERE name LIKE ''r%''')
+----
+0
+
+# the operators that SQLite has are written as before
+statement ok
+CREATE TABLE s.o_arithmetic (k INTEGER, CHECK (k + 1 - 2 * 3 / 4 % 5 < 100), CHECK (-k < 100 AND +k < 100))
+
+statement ok
+CREATE TABLE s.o_other (k INTEGER, s VARCHAR, CHECK ((k & 1 | 2) << 1 >> 1 < 99 AND ~k < 99),
+	CHECK (s || 'a' <> 'ba' AND length(s) < 9))
+
+query I
+SELECT unnest(string_split(sql, ', CHECK'))
+FROM sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name LIKE ''o%'' ORDER BY name')
+----
+CREATE TABLE o_arithmetic(k BIGINT
+((((k + 1) - (((2 * 3) / 4) % 5)) < 100))
+((((-(k)) < 100) AND ((+(k)) < 100))))
+CREATE TABLE o_other(k BIGINT, s VARCHAR
+(((((((k & 1) | 2) << 1) >> 1) < 99) AND ((~(k)) < 99)))
+((((s || 'a') != 'ba') AND (length(s) < 9))))
+
+statement ok
+INSERT INTO s.o_other VALUES (1, 'a')
+
+statement error
+INSERT INTO s.o_other VALUES (1, 'b')
+----
+CHECK constraint failed
+
+foreach table c_like c_not_like c_glob c_not_glob c_div c_special c_escape c_not_escape c_function c_call c_tail
+
+statement ok
+DROP TABLE d.{table}
+
+endloop
+
+statement ok
+DROP TABLE d.c_types
+
+statement ok
+DETACH s
+
+endloop

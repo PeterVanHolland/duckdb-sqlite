@@ -17,7 +17,7 @@ struct CreateViewInfo;
 struct CreateIndexInfo;
 
 //! The CREATE TABLE statement for a (bound) table definition - the column types are converted to SQLite types
-string GetCreateTableSQL(CreateTableInfo &info);
+string GetCreateTableSQL(ClientContext &context, CreateTableInfo &info);
 //! The CREATE VIEW statement for a view definition (written in DuckDB's SQL dialect)
 string GetCreateViewSQL(CreateViewInfo &info);
 //! The CREATE INDEX statement for an index on a table with the given definition
