@@ -572,16 +572,16 @@ private:
 		for (auto &constraint : optional_constraints) {
 			info->constraints.push_back(constraint->Copy());
 			string error;
-			if (!db.TryPrepareStrict(GetCreateTableSQL(*info), error)) {
+			if (!db.TryPrepareStrict(GetCreateTableSQL(context, *info), error)) {
 				info->constraints.pop_back();
 				// report the table itself if it cannot be created without the constraint either
-				if (!db.TryPrepareStrict(GetCreateTableSQL(*info), error)) {
+				if (!db.TryPrepareStrict(GetCreateTableSQL(context, *info), error)) {
 					break;
 				}
 				WarnConstraint(name, *constraint, "SQLite does not accept it");
 			}
 		}
-		TryCreate("table", name, GetCreateTableSQL(*info));
+		TryCreate("table", name, GetCreateTableSQL(context, *info));
 	}
 
 	void TryCreateFromSource(const string &type, const string &name, const string &sql) {
