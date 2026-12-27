@@ -13,8 +13,8 @@ SQLiteTableEntry::SQLiteTableEntry(Catalog &catalog, SchemaCatalogEntry &schema,
                                    bool all_varchar, vector<bool> utf8_text_affinity_p, SQLiteTableShape shape)
     : TableCatalogEntry(catalog, schema, info), all_varchar(all_varchar),
       utf8_text_affinity(std::move(utf8_text_affinity_p)), rowid_name(std::move(shape.rowid_name)),
-      integer_primary_key(std::move(shape.integer_primary_key)), generated_columns(shape.generated_columns),
-      columns(std::move(info.columns)) {
+      integer_primary_key(std::move(shape.integer_primary_key)), time_defaults(std::move(shape.time_defaults)),
+      generated_columns(shape.generated_columns), columns(std::move(info.columns)) {
 }
 
 void SQLiteTableEntry::LoadIndexes(ClientContext &context) {

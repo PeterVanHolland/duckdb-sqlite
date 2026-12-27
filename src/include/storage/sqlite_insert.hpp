@@ -18,7 +18,8 @@ namespace duckdb {
 class SQLiteInsert : public PhysicalOperator {
 public:
 	//! INSERT INTO
-	SQLiteInsert(PhysicalPlan &physical_plan, LogicalOperator &op, TableCatalogEntry &table);
+	SQLiteInsert(PhysicalPlan &physical_plan, LogicalOperator &op, TableCatalogEntry &table,
+	             vector<bool> sqlite_defaults);
 	//! CREATE TABLE AS
 	SQLiteInsert(PhysicalPlan &physical_plan, LogicalOperator &op, SchemaCatalogEntry &schema,
 	             unique_ptr<BoundCreateTableInfo> info);
@@ -29,6 +30,8 @@ public:
 	optional_ptr<SchemaCatalogEntry> schema;
 	//! Create table info, in case of CREATE TABLE AS
 	unique_ptr<BoundCreateTableInfo> info;
+	//! The input columns whose default SQLite evaluates
+	vector<bool> sqlite_defaults;
 
 public:
 	// Source interface

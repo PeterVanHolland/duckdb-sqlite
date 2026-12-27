@@ -375,7 +375,45 @@ static unique_ptr<ParsedExpression> SQLiteStringDefault(const string &str, const
 	return ConstantExpression::FromValue(value);
 }
 
-static unique_ptr<ParsedExpression> ParseSQLiteDefault(const string &default_value, const LogicalType &column_type) {
+//! CURRENT_TIMESTAMP, CURRENT_DATE and CURRENT_TIME are keywords in a SQLite DEFAULT clause, unless they are quoted
+static bool IsSQLiteTimeDefault(const Identifier &name, const string &default_value) {
+	if (!(name == "current_timestamp" || name == "current_date" || name == "current_time")) {
+		return false;
+	}
+	for (auto &token : Parser::Tokenize(default_value)) {
+		auto first = default_value[token.start];
+		if (token.type != SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT && (first == '"' || first == '`')) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! The UTC text that SQLite stores for the keyword, as the default that DuckDB evaluates
+static unique_ptr<ParsedExpression> SQLiteTimeDefault(const Identifier &name, const LogicalType &column_type) {
+	auto type = LogicalTypeId::TIME;
+	string format = "%H:%M:%S";
+	if (name == "current_timestamp") {
+		type = LogicalTypeId::TIMESTAMP;
+		format = "%Y-%m-%d %H:%M:%S";
+	} else if (name == "current_date") {
+		type = LogicalTypeId::DATE;
+		format = "%Y-%m-%d";
+	}
+	if (column_type.id() != LogicalTypeId::VARCHAR && column_type.id() != type) {
+		// a value of this type is not the text that SQLite stores
+		return nullptr;
+	}
+	// full names, so that a macro of the session cannot take the place of a function
+	auto expressions = Parser::GetBuiltinParser().ParseExpressionList(StringUtil::Format(
+	    "system.main.strftime(system.main.make_timestamp(system.main.epoch_us(system.main.get_current_timestamp())), "
+	    "'%s')",
+	    format));
+	return std::move(expressions[0]);
+}
+
+static unique_ptr<ParsedExpression> ParseSQLiteDefault(const string &default_value, const LogicalType &column_type,
+                                                       bool &time_default) {
 	if (default_value == "\"\"") {
 		// the DuckDB parser does not accept zero-length delimited identifiers
 		return SQLiteStringDefault(string(), column_type);
@@ -387,8 +425,13 @@ static unique_ptr<ParsedExpression> ParseSQLiteDefault(const string &default_val
 	auto &expr = expressions[0];
 	if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 		auto &column_ref = expr->Cast<ColumnRefExpression>();
+		auto &name = column_ref.GetColumnName();
+		time_default = !column_ref.IsQualified() && IsSQLiteTimeDefault(name, default_value);
+		if (time_default) {
+			return SQLiteTimeDefault(name, column_type);
+		}
 		if (!column_ref.IsQualified()) {
-			return SQLiteStringDefault(column_ref.GetColumnName().GetIdentifierName(), column_type);
+			return SQLiteStringDefault(name.GetIdentifierName(), column_type);
 		}
 	}
 	return std::move(expr);
@@ -458,12 +501,14 @@ void SQLiteDB::GetTableInfo(const string &table_name, bool utf8, ColumnList &col
 			primary_key_type = stmt.GetValue<string>(2);
 		}
 		ColumnDefinition column(Identifier(std::move(sqlite_colname)), std::move(column_type));
+		bool time_default = false;
 		if (!default_value.empty()) {
-			auto default_expr = ParseSQLiteDefault(default_value, column.Type());
+			auto default_expr = ParseSQLiteDefault(default_value, column.Type(), time_default);
 			if (default_expr) {
 				column.SetDefaultValue(std::move(default_expr));
 			}
 		}
+		shape.time_defaults.push_back(time_default);
 		columns.AddColumn(std::move(column));
 		if (not_null) {
 			constraints.push_back(make_uniq<NotNullConstraint>(LogicalIndex(cid)));

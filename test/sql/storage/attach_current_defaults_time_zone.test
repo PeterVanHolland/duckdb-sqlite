@@ -1,0 +1,260 @@
+# name: test/sql/storage/attach_current_defaults_time_zone.test
+# description: Test that CURRENT_TIMESTAMP, CURRENT_DATE and CURRENT_TIME defaults store SQLite's values in any zone
+# group: [storage]
+
+require sqlite_scanner
+
+require icu
+
+statement ok
+ATTACH '{TEST_DIR}/attach_current_defaults_time_zone.db' AS s (TYPE SQLITE)
+
+statement ok
+FROM sqlite_query('s', 'CREATE TABLE orders (
+    id     INTEGER,
+    placed TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    day    DATE DEFAULT CURRENT_DATE,
+    hour   TEXT DEFAULT CURRENT_TIME,
+    stamp  TEXT DEFAULT CURRENT_TIMESTAMP)')
+
+statement ok
+FROM sqlite_query('s', 'CREATE TABLE keyed (zone TEXT PRIMARY KEY, stamp TEXT DEFAULT CURRENT_TIMESTAMP)')
+
+# SQLite inserts the rows with id 0 itself, checked compares each row of DuckDB with them
+statement ok
+FROM sqlite_query('s', 'CREATE VIEW checked AS
+SELECT d.id, typeof(d.placed) AS placed_type, length(d.placed) AS placed_length,
+       CAST(round((unixepoch(substr(d.placed, 1, 19)) - unixepoch(c.placed)) / 3600.0) AS INTEGER) AS placed_hours,
+       typeof(d.day) AS day_type, length(d.day) AS day_length, d.day BETWEEN b.day AND c.day AS day_between,
+       typeof(d.hour) AS hour_type, length(d.hour) AS hour_length,
+       CAST(round(((unixepoch(substr(c.stamp, 1, 11) || substr(d.hour, 1, 8)) - unixepoch(c.stamp) + 129600)
+                   % 86400 - 43200) / 3600.0) AS INTEGER) AS hour_hours,
+       typeof(d.stamp) AS stamp_type, length(d.stamp) AS stamp_length,
+       CAST(round((unixepoch(substr(d.stamp, 1, 19)) - unixepoch(c.stamp)) / 3600.0) AS INTEGER) AS stamp_hours
+FROM orders d
+JOIN orders b ON b.rowid = (SELECT max(rowid) FROM orders WHERE id = 0 AND rowid < d.rowid)
+JOIN orders c ON c.rowid = (SELECT min(rowid) FROM orders WHERE id = 0 AND rowid > d.rowid)
+WHERE d.id IS NULL OR d.id BETWEEN 1 AND 9
+ORDER BY d.rowid')
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH '{TEST_DIR}/attach_current_defaults_time_zone.db' AS s (TYPE SQLITE)
+
+foreach tz Asia/Tokyo America/Los_Angeles UTC
+
+statement ok
+SET TimeZone = '{tz}'
+
+# no value for the columns
+statement ok
+INSERT INTO s.orders (id) VALUES (1)
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+# DEFAULT in the statement
+statement ok
+INSERT INTO s.orders VALUES (2, DEFAULT, DEFAULT, DEFAULT, DEFAULT)
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+statement ok
+INSERT INTO s.orders VALUES (3, TIMESTAMP '2001-02-03 04:05:06', DATE '2001-02-03', '04:05:06', 'old')
+
+statement ok
+UPDATE s.orders SET placed = DEFAULT, day = DEFAULT, hour = DEFAULT, stamp = DEFAULT WHERE stamp = 'old'
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+statement ok
+MERGE INTO s.orders AS o USING (SELECT 4 AS id, 'new' AS stamp) AS n ON o.stamp = n.stamp
+WHEN NOT MATCHED THEN INSERT (id) VALUES (n.id)
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+statement ok
+INSERT INTO s.keyed (zone) VALUES ('{tz}') ON CONFLICT DO NOTHING
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO keyed (zone) VALUES (''SQLite {tz}'')')
+
+endloop
+
+# other statements that give the columns no value
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+statement ok
+INSERT INTO s.orders DEFAULT VALUES
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+statement ok
+INSERT INTO s.orders (id) SELECT 5
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+statement ok
+PREPARE insert_order AS INSERT INTO s.orders (id) VALUES (?)
+
+statement ok
+EXECUTE insert_order(6)
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+statement ok
+COPY (SELECT 7 AS id) TO '{TEST_DIR}/attach_current_defaults_time_zone.csv'
+
+statement ok
+COPY s.orders (id) FROM '{TEST_DIR}/attach_current_defaults_time_zone.csv'
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+# every row of DuckDB holds what SQLite stores
+query ITIITIITIITII
+SELECT * FROM sqlite_query('s', 'SELECT * FROM checked')
+----
+1	text	19	0	text	10	1	text	8	0	text	19	0
+2	text	19	0	text	10	1	text	8	0	text	19	0
+3	text	19	0	text	10	1	text	8	0	text	19	0
+4	text	19	0	text	10	1	text	8	0	text	19	0
+1	text	19	0	text	10	1	text	8	0	text	19	0
+2	text	19	0	text	10	1	text	8	0	text	19	0
+3	text	19	0	text	10	1	text	8	0	text	19	0
+4	text	19	0	text	10	1	text	8	0	text	19	0
+1	text	19	0	text	10	1	text	8	0	text	19	0
+2	text	19	0	text	10	1	text	8	0	text	19	0
+3	text	19	0	text	10	1	text	8	0	text	19	0
+4	text	19	0	text	10	1	text	8	0	text	19	0
+NULL	text	19	0	text	10	1	text	8	0	text	19	0
+5	text	19	0	text	10	1	text	8	0	text	19	0
+6	text	19	0	text	10	1	text	8	0	text	19	0
+7	text	19	0	text	10	1	text	8	0	text	19	0
+
+query TII
+SELECT * FROM sqlite_query('s', 'SELECT d.zone, length(d.stamp),
+       CAST(round((unixepoch(substr(d.stamp, 1, 19)) - unixepoch(c.stamp)) / 3600.0) AS INTEGER)
+FROM keyed d JOIN keyed c ON c.zone = ''SQLite '' || d.zone ORDER BY d.zone')
+----
+America/Los_Angeles	19	0
+Asia/Tokyo	19	0
+UTC	19	0
+
+# values of the statement are stored as given, also NULL and a keyword of DuckDB
+statement ok
+INSERT INTO s.orders VALUES (10, TIMESTAMP '2001-02-03 04:05:06', DATE '2001-02-03', '04:05:06', 'given')
+
+statement ok
+INSERT INTO s.orders (id, placed, stamp) VALUES (11, TIMESTAMP '2001-02-03 04:05:06', NULL)
+
+statement ok
+INSERT INTO s.orders (id, stamp) VALUES (12, current_timestamp)
+
+query TTTT
+SELECT * FROM sqlite_query('s', 'SELECT placed, day, hour, stamp FROM orders WHERE id = 10')
+----
+2001-02-03 04:05:06	2001-02-03	04:05:06	given
+
+query TTII
+SELECT * FROM sqlite_query('s', 'SELECT placed, stamp, length(day), length(hour) FROM orders WHERE id = 11')
+----
+2001-02-03 04:05:06	NULL	10	8
+
+query TII
+SELECT * FROM sqlite_query('s', 'SELECT substr(stamp, -3), length(placed), length(day) FROM orders WHERE id = 12')
+----
++09	19	10
+
+statement error
+INSERT INTO s.orders (id) VALUES (13) RETURNING *
+----
+RETURNING clause not yet supported for insertion into SQLite table
+
+# a macro of the session with the name of a function of the default changes nothing
+statement ok
+CREATE TEMP MACRO strftime(x) AS x
+
+statement ok
+CREATE MACRO epoch_us(x) AS 0
+
+statement ok
+INSERT INTO s.orders VALUES (8, DEFAULT, DEFAULT, DEFAULT, DEFAULT)
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+statement ok
+INSERT INTO s.orders (id) VALUES (9)
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+query ITIITIITIITII
+SELECT * FROM sqlite_query('s', 'SELECT * FROM checked WHERE id IN (8, 9) ORDER BY id')
+----
+8	text	19	0	text	10	1	text	8	0	text	19	0
+9	text	19	0	text	10	1	text	8	0	text	19	0
+
+statement ok
+DROP MACRO strftime
+
+statement ok
+DROP MACRO epoch_us
+
+# SQLite evaluates a default in every column of a table and in a column of another type
+statement ok
+FROM sqlite_query('s', 'CREATE TABLE stamps (at TEXT DEFAULT CURRENT_TIMESTAMP, day TEXT DEFAULT CURRENT_DATE)')
+
+statement ok
+FROM sqlite_query('s', 'CREATE TABLE odd (
+    id      INTEGER,
+    whole   INTEGER DEFAULT CURRENT_TIMESTAMP,
+    part    REAL DEFAULT CURRENT_DATE,
+    bytes   BLOB DEFAULT CURRENT_TIME,
+    untyped DEFAULT CURRENT_TIMESTAMP)')
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH '{TEST_DIR}/attach_current_defaults_time_zone.db' AS s (TYPE SQLITE)
+
+statement ok
+INSERT INTO s.stamps DEFAULT VALUES
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO stamps DEFAULT VALUES')
+
+query III
+SELECT * FROM sqlite_query('s', 'SELECT length(d.at), length(d.day),
+       CAST(round((unixepoch(substr(d.at, 1, 19)) - unixepoch(c.at)) / 3600.0) AS INTEGER)
+FROM stamps d, stamps c WHERE d.rowid = 1 AND c.rowid = 2')
+----
+19	10	0
+
+statement ok
+INSERT INTO s.odd (id) VALUES (1)
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO odd (id) VALUES (0)')
+
+query TITITITII
+SELECT * FROM sqlite_query('s', 'SELECT typeof(d.whole), length(d.whole), typeof(d.part), length(d.part),
+       typeof(d.bytes), length(d.bytes), typeof(d.untyped), length(d.untyped),
+       CAST(round((unixepoch(d.untyped) - unixepoch(c.untyped)) / 3600.0) AS INTEGER)
+FROM odd d, odd c WHERE d.id = 1 AND c.id = 0')
+----
+text	19	text	10	text	8	text	19	0

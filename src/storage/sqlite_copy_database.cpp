@@ -792,7 +792,7 @@ private:
 		auto sanitized_name = SQLiteUtils::SanitizeString(name);
 		identifier_map_t<string> current_defaults;
 		{
-			// the table entry reads these keywords as strings
+			// the table entry does not keep these keywords as defaults
 			auto stmt = db.Prepare(StringUtil::Format("SELECT name, dflt_value FROM pragma_table_info('%s') WHERE "
 			                                          "lower(dflt_value) IN ('current_timestamp', 'current_date', "
 			                                          "'current_time')",
