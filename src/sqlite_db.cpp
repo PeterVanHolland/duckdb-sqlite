@@ -401,11 +401,14 @@ static unique_ptr<ParsedExpression> SQLiteTimeDefault(const Identifier &name, co
 		format = "%Y-%m-%d";
 	}
 	if (column_type.id() != LogicalTypeId::VARCHAR && column_type.id() != type) {
-		// DuckDB cannot write the value into a column of this type
+		// a value of this type is not the text that SQLite stores
 		return nullptr;
 	}
-	auto expressions = Parser::GetBuiltinParser().ParseExpressionList(
-	    StringUtil::Format("strftime(make_timestamp(epoch_us(get_current_timestamp())), '%s')", format));
+	// full names, so that a macro of the session cannot take the place of a function
+	auto expressions = Parser::GetBuiltinParser().ParseExpressionList(StringUtil::Format(
+	    "system.main.strftime(system.main.make_timestamp(system.main.epoch_us(system.main.get_current_timestamp())), "
+	    "'%s')",
+	    format));
 	return std::move(expressions[0]);
 }
 
