@@ -37,11 +37,11 @@ FROM s.t
 ----
 true	true	true	true	true	CURRENT_TIMESTAMP	current_date
 
-# the defaults stay the keywords, which SQLite understands too
+# DuckDB shows the defaults as the UTC text that SQLite stores
 query II
 SELECT column_name, column_default FROM duckdb_columns()
 WHERE database_name = 's' AND table_name = 't' AND column_name IN ('ts', 'd', 'tm') ORDER BY column_index
 ----
-ts	CURRENT_TIMESTAMP
-d	current_date
-tm	CURRENT_TIME
+ts	strftime(make_timestamp(epoch_us(get_current_timestamp())), '%Y-%m-%d %H:%M:%S')
+d	strftime(make_timestamp(epoch_us(get_current_timestamp())), '%Y-%m-%d')
+tm	strftime(make_timestamp(epoch_us(get_current_timestamp())), '%H:%M:%S')
