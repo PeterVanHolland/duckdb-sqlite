@@ -42,6 +42,6 @@ query II
 SELECT column_name, column_default FROM duckdb_columns()
 WHERE database_name = 's' AND table_name = 't' AND column_name IN ('ts', 'd', 'tm') ORDER BY column_index
 ----
-ts	strftime(make_timestamp(epoch_us(get_current_timestamp())), '%Y-%m-%d %H:%M:%S')
-d	strftime(make_timestamp(epoch_us(get_current_timestamp())), '%Y-%m-%d')
-tm	strftime(make_timestamp(epoch_us(get_current_timestamp())), '%H:%M:%S')
+ts	"system".main.strftime("system".main.make_timestamp("system".main.epoch_us("system".main.get_current_timestamp())), '%Y-%m-%d %H:%M:%S')
+d	"system".main.strftime("system".main.make_timestamp("system".main.epoch_us("system".main.get_current_timestamp())), '%Y-%m-%d')
+tm	"system".main.strftime("system".main.make_timestamp("system".main.epoch_us("system".main.get_current_timestamp())), '%H:%M:%S')

@@ -183,6 +183,37 @@ INSERT INTO s.orders (id) VALUES (13) RETURNING *
 ----
 RETURNING clause not yet supported for insertion into SQLite table
 
+# a macro of the session with the name of a function of the default changes nothing
+statement ok
+CREATE TEMP MACRO strftime(x) AS x
+
+statement ok
+CREATE MACRO epoch_us(x) AS 0
+
+statement ok
+INSERT INTO s.orders VALUES (8, DEFAULT, DEFAULT, DEFAULT, DEFAULT)
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+statement ok
+INSERT INTO s.orders (id) VALUES (9)
+
+statement ok
+FROM sqlite_query('s', 'INSERT INTO orders (id) VALUES (0)')
+
+query ITIITIITIITII
+SELECT * FROM sqlite_query('s', 'SELECT * FROM checked WHERE id IN (8, 9) ORDER BY id')
+----
+8	text	19	0	text	10	1	text	8	0	text	19	0
+9	text	19	0	text	10	1	text	8	0	text	19	0
+
+statement ok
+DROP MACRO strftime
+
+statement ok
+DROP MACRO epoch_us
+
 # SQLite evaluates a default in every column of a table and in a column of another type
 statement ok
 FROM sqlite_query('s', 'CREATE TABLE stamps (at TEXT DEFAULT CURRENT_TIMESTAMP, day TEXT DEFAULT CURRENT_DATE)')
