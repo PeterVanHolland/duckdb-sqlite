@@ -389,19 +389,24 @@ static bool IsSQLiteTimeDefault(const Identifier &name, const string &default_va
 	return true;
 }
 
-//! The keyword as the default that DuckDB evaluates
+//! The UTC text that SQLite stores for the keyword, as the default that DuckDB evaluates
 static unique_ptr<ParsedExpression> SQLiteTimeDefault(const Identifier &name, const LogicalType &column_type) {
 	auto type = LogicalTypeId::TIME;
+	string format = "%H:%M:%S";
 	if (name == "current_timestamp") {
 		type = LogicalTypeId::TIMESTAMP;
+		format = "%Y-%m-%d %H:%M:%S";
 	} else if (name == "current_date") {
 		type = LogicalTypeId::DATE;
+		format = "%Y-%m-%d";
 	}
 	if (column_type.id() != LogicalTypeId::VARCHAR && column_type.id() != type) {
 		// DuckDB cannot write the value into a column of this type
 		return nullptr;
 	}
-	return make_uniq<ColumnRefExpression>(name);
+	auto expressions = Parser::GetBuiltinParser().ParseExpressionList(
+	    StringUtil::Format("strftime(make_timestamp(epoch_us(get_current_timestamp())), '%s')", format));
+	return std::move(expressions[0]);
 }
 
 static unique_ptr<ParsedExpression> ParseSQLiteDefault(const string &default_value, const LogicalType &column_type,
