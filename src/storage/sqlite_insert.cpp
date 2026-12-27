@@ -13,8 +13,10 @@
 
 namespace duckdb {
 
-SQLiteInsert::SQLiteInsert(PhysicalPlan &physical_plan, LogicalOperator &op, TableCatalogEntry &table)
-    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, op.types, 1), table(&table), schema(nullptr) {
+SQLiteInsert::SQLiteInsert(PhysicalPlan &physical_plan, LogicalOperator &op, TableCatalogEntry &table,
+                           vector<bool> sqlite_defaults_p)
+    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, op.types, 1), table(&table), schema(nullptr),
+      sqlite_defaults(std::move(sqlite_defaults_p)) {
 }
 
 SQLiteInsert::SQLiteInsert(PhysicalPlan &physical_plan, LogicalOperator &op, SchemaCatalogEntry &schema,
@@ -35,27 +37,35 @@ public:
 	string table_name;
 	SQLiteStatement statement;
 	idx_t insert_count;
-	//! The number of columns in the INSERT statement
+	//! The number of input columns
 	idx_t column_count;
 };
 
 //! The input contains all physical columns of the table, with defaults filled in for unspecified columns
 //! SQLite generated columns are hidden from "PRAGMA table_info", so they are not part of the table entry
-string GetInsertSQL(SQLiteTableEntry *entry, idx_t &column_count) {
+string GetInsertSQL(SQLiteTableEntry *entry, const vector<bool> &sqlite_defaults, idx_t &column_count) {
 	string result;
 	result = "INSERT INTO " + SQLiteUtils::WriteOptionallyQuoted(entry->name.GetIdentifierName());
-	result += " (";
+	string names;
 	column_count = 0;
+	idx_t value_count = 0;
 	for (auto &col : entry->GetColumns().Physical()) {
-		if (column_count > 0) {
-			result += ", ";
+		auto index = column_count++;
+		if (index < sqlite_defaults.size() && sqlite_defaults[index]) {
+			// SQLite evaluates the default
+			continue;
 		}
-		result += SQLiteUtils::WriteOptionallyQuoted(col.GetName().GetIdentifierName());
-		column_count++;
+		if (value_count++ > 0) {
+			names += ", ";
+		}
+		names += SQLiteUtils::WriteOptionallyQuoted(col.GetName().GetIdentifierName());
 	}
-	result += ")";
+	if (value_count == 0) {
+		return result + " DEFAULT VALUES;";
+	}
+	result += " (" + names + ")";
 	result += " VALUES (";
-	for (idx_t i = 0; i < column_count; i++) {
+	for (idx_t i = 0; i < value_count; i++) {
 		if (i > 0) {
 			result += ", ";
 		}
@@ -78,7 +88,8 @@ unique_ptr<GlobalSinkState> SQLiteInsert::GetGlobalSinkState(ClientContext &cont
 	auto result = make_uniq<SQLiteInsertGlobalState>(context);
 	result->transaction = transaction;
 	result->table_name = insert_table->name.GetIdentifierName();
-	result->statement = transaction.GetDB(context).Prepare(GetInsertSQL(insert_table, result->column_count));
+	auto sql = GetInsertSQL(insert_table, sqlite_defaults, result->column_count);
+	result->statement = transaction.GetDB(context).Prepare(sql);
 	return std::move(result);
 }
 
@@ -94,9 +105,13 @@ SinkResultType SQLiteInsert::Sink(ExecutionContext &context, DataChunk &chunk, O
 	chunk.Flatten();
 	auto &stmt = gstate.statement;
 	for (idx_t r = 0; r < chunk.size(); r++) {
+		idx_t parameter = 0;
 		for (idx_t c = 0; c < chunk.ColumnCount(); c++) {
+			if (c < sqlite_defaults.size() && sqlite_defaults[c]) {
+				continue;
+			}
 			auto &col = chunk.data[c];
-			stmt.BindValue(col, c, r);
+			stmt.BindValue(col, parameter++, r);
 		}
 		// execute and clear bindings
 		stmt.Step();
@@ -187,7 +202,12 @@ PhysicalOperator &SQLiteCatalog::PlanInsert(ClientContext &context, PhysicalPlan
 		throw InternalException("SQLiteCatalog::PlanInsert: insert without a child plan");
 	}
 	auto &inner_plan = AddCastToSQLiteTypes(context, planner, *plan);
-	auto &insert = planner.Make<SQLiteInsert>(op, op.table);
+	auto sqlite_defaults = op.table.Cast<SQLiteTableEntry>().time_defaults;
+	for (idx_t i = 0; i < sqlite_defaults.size(); i++) {
+		// the binder moved the default of a column without a value into the plan
+		sqlite_defaults[i] = sqlite_defaults[i] && i < op.bound_defaults.size() && !op.bound_defaults[i];
+	}
+	auto &insert = planner.Make<SQLiteInsert>(op, op.table, std::move(sqlite_defaults));
 	insert.children.push_back(inner_plan);
 	return insert;
 }

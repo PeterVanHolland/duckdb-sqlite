@@ -389,7 +389,23 @@ static bool IsSQLiteTimeDefault(const Identifier &name, const string &default_va
 	return true;
 }
 
-static unique_ptr<ParsedExpression> ParseSQLiteDefault(const string &default_value, const LogicalType &column_type) {
+//! The keyword as the default that DuckDB evaluates
+static unique_ptr<ParsedExpression> SQLiteTimeDefault(const Identifier &name, const LogicalType &column_type) {
+	auto type = LogicalTypeId::TIME;
+	if (name == "current_timestamp") {
+		type = LogicalTypeId::TIMESTAMP;
+	} else if (name == "current_date") {
+		type = LogicalTypeId::DATE;
+	}
+	if (column_type.id() != LogicalTypeId::VARCHAR && column_type.id() != type) {
+		// DuckDB cannot write the value into a column of this type
+		return nullptr;
+	}
+	return make_uniq<ColumnRefExpression>(name);
+}
+
+static unique_ptr<ParsedExpression> ParseSQLiteDefault(const string &default_value, const LogicalType &column_type,
+                                                       bool &time_default) {
 	if (default_value == "\"\"") {
 		// the DuckDB parser does not accept zero-length delimited identifiers
 		return SQLiteStringDefault(string(), column_type);
@@ -402,7 +418,11 @@ static unique_ptr<ParsedExpression> ParseSQLiteDefault(const string &default_val
 	if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 		auto &column_ref = expr->Cast<ColumnRefExpression>();
 		auto &name = column_ref.GetColumnName();
-		if (!column_ref.IsQualified() && !IsSQLiteTimeDefault(name, default_value)) {
+		time_default = !column_ref.IsQualified() && IsSQLiteTimeDefault(name, default_value);
+		if (time_default) {
+			return SQLiteTimeDefault(name, column_type);
+		}
+		if (!column_ref.IsQualified()) {
 			return SQLiteStringDefault(name.GetIdentifierName(), column_type);
 		}
 	}
@@ -473,12 +493,14 @@ void SQLiteDB::GetTableInfo(const string &table_name, bool utf8, ColumnList &col
 			primary_key_type = stmt.GetValue<string>(2);
 		}
 		ColumnDefinition column(Identifier(std::move(sqlite_colname)), std::move(column_type));
+		bool time_default = false;
 		if (!default_value.empty()) {
-			auto default_expr = ParseSQLiteDefault(default_value, column.Type());
+			auto default_expr = ParseSQLiteDefault(default_value, column.Type(), time_default);
 			if (default_expr) {
 				column.SetDefaultValue(std::move(default_expr));
 			}
 		}
+		shape.time_defaults.push_back(time_default);
 		columns.AddColumn(std::move(column));
 		if (not_null) {
 			constraints.push_back(make_uniq<NotNullConstraint>(LogicalIndex(cid)));

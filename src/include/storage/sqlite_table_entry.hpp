@@ -29,6 +29,8 @@ public:
 	string rowid_name;
 	//! The column of the INTEGER PRIMARY KEY, which is an alias of the row id - empty if there is none
 	string integer_primary_key;
+	//! Whether SQLite evaluates the default of each column, a time keyword
+	vector<bool> time_defaults;
 
 	//! The metadata that is only used by remote pushdown - it is only read from SQLite (has_pushdown_info) for
 	//! databases attached with sqlite_enable_remote_pushdown

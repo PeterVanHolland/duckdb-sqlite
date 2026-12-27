@@ -26,6 +26,8 @@ struct SQLiteTableShape {
 	//! The column of the INTEGER PRIMARY KEY, which is an alias of the row id - empty if there is none
 	string integer_primary_key;
 	bool generated_columns = false;
+	//! Whether the default of each column is CURRENT_TIMESTAMP, CURRENT_DATE or CURRENT_TIME
+	vector<bool> time_defaults;
 };
 
 class SQLiteDB {
