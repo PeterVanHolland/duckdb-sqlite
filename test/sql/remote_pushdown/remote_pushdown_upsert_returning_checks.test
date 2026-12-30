@@ -1,0 +1,113 @@
+# name: test/sql/remote_pushdown/remote_pushdown_upsert_returning_checks.test
+# description: A pushed down upsert checks the values that RETURNING reads from the existing row
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_upsert_returning_checks.db' AS s (TYPE SQLITE)
+
+# rows 1 and 2 hold values whose storage class does not match the type of their column
+statement ok
+FROM sqlite_query(s, 'CREATE TABLE t(i INTEGER PRIMARY KEY, v INTEGER, w INTEGER, c VARCHAR, d DOUBLE)')
+
+statement ok
+FROM sqlite_query(s, 'INSERT INTO t VALUES (1, 1.7, 7, ''x'', 1.5), (2, 3, 7, x''6162'', ''zz''), ' ||
+    '(3, 3, 7, ''y'', 2.5)')
+
+# a returned column that the update leaves unchanged is checked like the table scan checks it
+statement error
+INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = 1 RETURNING v
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = 2 RETURNING *
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = 3 RETURNING v + 1 AS x
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT INTO s.t AS x VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = excluded.w RETURNING x.v
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT OR REPLACE INTO s.t (i, w) VALUES (1, 4) RETURNING v
+----
+column was declared as integer, found "1.7" of type "float" instead
+
+statement error
+INSERT INTO s.t VALUES (2, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = 5 RETURNING c
+----
+column was declared as text, found "ab" of type "blob" instead
+
+statement error
+INSERT INTO s.t VALUES (2, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = 5 RETURNING d
+----
+Invalid type in column "d"
+
+# also beside a check of what the update reads and a condition
+statement error
+INSERT INTO s.t VALUES (2, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = t.v + 1 WHERE t.w = 7 RETURNING c
+----
+column was declared as text, found "ab" of type "blob" instead
+
+# nothing was stored
+query IIIII
+FROM sqlite_query(s, 'SELECT i, typeof(v), w, quote(c), typeof(d) FROM t ORDER BY i')
+----
+1	real	7	'x'	real
+2	integer	7	X'6162'	text
+3	integer	7	'y'	real
+
+# a conflicting row is checked before the condition is tested, like the values that the update reads
+statement error
+INSERT INTO s.t VALUES (2, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = 6 WHERE t.w > 100 RETURNING c
+----
+column was declared as text, found "ab" of type "blob" instead
+
+# a row that the condition keeps from being updated is not returned
+query I
+INSERT INTO s.t VALUES (3, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = 6 WHERE t.w > 100 RETURNING c
+----
+
+# a column that the update assigns is returned as it is written
+query I
+INSERT INTO s.t VALUES (1, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET v = excluded.v RETURNING v
+----
+5
+
+query II
+INSERT OR REPLACE INTO s.t (i, c) VALUES (2, 'm') RETURNING i, c
+----
+2	m
+
+# a row whose values match their columns is returned
+query IIIII
+INSERT INTO s.t VALUES (3, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = 9 RETURNING *
+----
+3	3	9	y	2.5
+
+# an inserted row reads no existing row
+query I
+INSERT INTO s.t VALUES (4, 5, 0, 'n', 0) ON CONFLICT (i) DO UPDATE SET w = 9 RETURNING v
+----
+5
+
+query IIIII
+FROM sqlite_query(s, 'SELECT i, typeof(v), w, quote(c), typeof(d) FROM t ORDER BY i')
+----
+1	integer	7	'x'	real
+2	integer	7	'm'	text
+3	integer	9	'y'	real
+4	integer	0	'n'	real
