@@ -1321,7 +1321,12 @@ string SQLiteSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
 		// the target of a DML statement cannot be read through a subquery - convert its columns where they are used
 		auto column = ResolveTargetColumn(column_ref);
 		if (column) {
-			dml_read_columns.insert(column->Name().GetIdentifierName());
+			// the excluded values of an ON CONFLICT clause come from the statement, they are not read from the table
+			bool is_excluded =
+			    dml_bindings.size() > 1 && names.size() > 1 && names[names.size() - 2] == dml_bindings[1];
+			if (!is_excluded) {
+				dml_read_columns.insert(column->Name().GetIdentifierName());
+			}
 			auto read = SQLiteColumnRead(*dml_target, *column, result);
 			if (!read.empty()) {
 				if (column->Type().id() == LogicalTypeId::DATE || column->Type().id() == LogicalTypeId::TIMESTAMP) {
@@ -4762,10 +4767,7 @@ string SQLiteSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 		}
 	}
 	string result = ctes + target + source;
-	if (node.on_conflict_info) {
-		result += WriteOnConflict(*node.on_conflict_info, table, node.table_ref ? node.table_ref->alias : Identifier(),
-		                          columns, values_list.get());
-	}
+	// the conflict clause checks the columns that RETURNING reads, so RETURNING is written first
 	auto target_ref = make_uniq<BaseTableRef>();
 	target_ref->SetQualifiedName(QualifiedName(Identifier(), table.ParentSchema().name, table.name));
 	if (node.table_ref) {
@@ -4777,16 +4779,34 @@ string SQLiteSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 	dml_target = &table;
 	dml_bindings = {node.table_ref && !node.table_ref->alias.empty() ? node.table_ref->alias : table.name};
 	dml_scope = table_scopes.size();
-	result += WriteReturningList(node.returning_list, table);
+	dml_read_columns.clear();
+	auto returning = WriteReturningList(node.returning_list, table);
 	dml_target = nullptr;
 	table_scopes.pop_back();
-	return result;
+	if (node.on_conflict_info) {
+		case_insensitive_set_t returned_columns;
+		returned_columns.swap(dml_read_columns);
+		result += WriteOnConflict(*node.on_conflict_info, table, node.table_ref ? node.table_ref->alias : Identifier(),
+		                          columns, values_list.get(), returned_columns);
+	}
+	return result + returning;
+}
+
+//! Adds the returned columns that the update leaves unchanged
+static void AddReturnedColumns(case_insensitive_set_t &read_columns, const case_insensitive_set_t &returned_columns,
+                               const case_insensitive_set_t &assigned_columns) {
+	for (auto &name : returned_columns) {
+		if (assigned_columns.count(name) == 0) {
+			read_columns.insert(name);
+		}
+	}
 }
 
 string SQLiteSQLWriter::WriteOnConflict(const OnConflictInfo &info, SQLiteTableEntry &table,
                                         const Identifier &target_binding,
                                         const vector<reference<const ColumnDefinition>> &columns,
-                                        optional_ptr<const ExpressionListRef> values_list) {
+                                        optional_ptr<const ExpressionListRef> values_list,
+                                        const case_insensitive_set_t &returned_columns) {
 	if (info.action_type == OnConflictAction::THROW) {
 		return string();
 	}
@@ -4876,6 +4896,7 @@ string SQLiteSQLWriter::WriteOnConflict(const OnConflictInfo &info, SQLiteTableE
 	if (info.action_type == OnConflictAction::REPLACE) {
 		// INSERT OR REPLACE updates all inserted columns that are not part of the conflict target
 		string set_clause;
+		case_insensitive_set_t assigned_columns;
 		for (auto &column : columns) {
 			auto name = WriteIdentifier(column.get().Name());
 			bool is_conflict_column = false;
@@ -4887,11 +4908,17 @@ string SQLiteSQLWriter::WriteOnConflict(const OnConflictInfo &info, SQLiteTableE
 			}
 			set_clause +=
 			    (set_clause.empty() ? "" : ", ") + name + " = " + WriteIdentifier(string("excluded")) + "." + name;
+			assigned_columns.insert(column.get().Name().GetIdentifierName());
 		}
 		if (set_clause.empty()) {
 			return result + " DO NOTHING";
 		}
-		return result + " DO UPDATE SET " + set_clause;
+		dml_target = &table;
+		dml_bindings = {target_binding.empty() ? table.name : target_binding};
+		AddReturnedColumns(dml_read_columns, returned_columns, assigned_columns);
+		result += " DO UPDATE SET " + set_clause + WriteDMLCondition(string());
+		dml_target = nullptr;
+		return result;
 	}
 	// DO UPDATE - the SET expressions can reference the target table and the excluded values
 	auto target_ref = make_uniq<BaseTableRef>();
@@ -4908,10 +4935,24 @@ string SQLiteSQLWriter::WriteOnConflict(const OnConflictInfo &info, SQLiteTableE
 	dml_target = &table;
 	dml_bindings = {target_binding.empty() ? table.name : target_binding, Identifier("excluded")};
 	dml_scope = table_scopes.size();
+	dml_read_columns.clear();
 	result += " DO UPDATE SET " + WriteSetClause(*info.set_info, table);
+	string condition;
 	if (info.set_info->condition) {
-		result += " WHERE " + WriteCondition(*info.set_info->condition);
+		condition = WriteCondition(*info.set_info->condition);
 	}
+	case_insensitive_set_t assigned_columns;
+	for (auto &column_name : info.set_info->columns) {
+		assigned_columns.insert(table.GetColumn(column_name).Name().GetIdentifierName());
+	}
+	AddReturnedColumns(dml_read_columns, returned_columns, assigned_columns);
+	// the columns of the existing row that the statement refers to are checked like the table scan checks them, as in
+	// UPDATE and DELETE - in front of the condition, DuckDB scans the columns it needs before the condition is tested
+	auto checks = WriteDMLCondition(string());
+	if (!condition.empty()) {
+		checks += (checks.empty() ? " WHERE " : " AND ") + condition;
+	}
+	result += checks;
 	dml_target = nullptr;
 	table_scopes.pop_back();
 	return result;

@@ -152,7 +152,8 @@ private:
 	string WriteInsertNode(const InsertQueryNode &node);
 	string WriteOnConflict(const OnConflictInfo &info, SQLiteTableEntry &table, const Identifier &target_binding,
 	                       const vector<reference<const ColumnDefinition>> &columns,
-	                       optional_ptr<const ExpressionListRef> values_list);
+	                       optional_ptr<const ExpressionListRef> values_list,
+	                       const case_insensitive_set_t &returned_columns);
 	string WriteSetClause(const UpdateSetInfo &set_info, SQLiteTableEntry &table);
 	string WriteAssignment(const ParsedExpression &expr, const ColumnDefinition &column);
 	string WriteReturningList(const vector<unique_ptr<ParsedExpression>> &returning_list, SQLiteTableEntry &table);
