@@ -1,0 +1,97 @@
+# name: test/sql/remote_pushdown/remote_pushdown_text_growth.test
+# description: A statement whose rewrites multiply the SQL text is not pushed down
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_text_growth.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.t (k INTEGER, v VARCHAR)
+
+statement ok
+INSERT INTO s.t VALUES (7, 'a'), (-3, 'b'), (0, 'c')
+
+# two levels are pushed
+query II
+EXPLAIN SELECT sign(sign(k)) FROM s.t
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+# sign writes its operand three times, the operand of the eleventh level has 2 million characters
+query II
+EXPLAIN SELECT sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(k)))))))))))) FROM s.t
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query I
+SELECT sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(k)))))))))))) FROM s.t ORDER BY k
+----
+-1
+0
+1
+
+# hex writes its operand twice
+query II
+EXPLAIN SELECT length(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(v))))))))))))))))) FROM s.t
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query I
+SELECT length(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(hex(v))))))))))))))))) FROM s.t ORDER BY k
+----
+65536
+65536
+65536
+
+# the other statements run as they do without the pushdown
+statement ok
+UPDATE s.t SET v = 'p' WHERE sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(k)))))))))))) = 1
+
+statement ok
+DELETE FROM s.t WHERE sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(sign(k)))))))))))) = 0
+
+query II
+SELECT k, v FROM s.t ORDER BY k
+----
+-3	b
+7	p
+
+# a long operand that is written once is pushed
+query II
+EXPLAIN SELECT count(*) FROM s.t WHERE v <> repeat('x', 1200000)
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+query I
+SELECT count(*) FROM s.t WHERE v <> repeat('x', 1200000)
+----
+2
+
+# a long operand that the statement itself holds twice is pushed as well
+query II
+EXPLAIN SELECT count(*) FROM s.t WHERE v || repeat('x', 1200000) = v || repeat('x', 1200000)
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+query I
+SELECT count(*) FROM s.t WHERE v || repeat('x', 1200000) = v || repeat('x', 1200000)
+----
+2
+
+# NULLIF writes its first operand by two calls of the writer, sixteen levels are 2.9 million characters in a view
+statement ok
+CREATE VIEW s.w AS SELECT nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(
+nullif(nullif(nullif(nullif(nullif(nullif(nullif(nullif(k, 100), 101), 102), 103), 104), 105), 106), 107),
+108), 109), 110), 111), 112), 113), 114), 115) AS x FROM s.t
+
+query I
+SELECT length(sql) < 1000 FROM sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name = ''w''')
+----
+true

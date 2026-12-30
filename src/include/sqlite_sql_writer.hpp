@@ -194,6 +194,8 @@ private:
 	                          const string &alias);
 
 	string WriteExpression(const ParsedExpression &expr);
+	//! The text of an expression, without the check for repeated long operands
+	string WriteExpressionText(const ParsedExpression &expr);
 	string WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions, const string &separator = ", ");
 	string WriteColumnRef(const ColumnRefExpression &column_ref);
 	string WriteConstant(const Value &value);
@@ -257,6 +259,8 @@ private:
 	bool create_table_as = false;
 	//! Counter for generating aliases for unnamed subqueries
 	idx_t unnamed_subquery_index = 0;
+	//! The long texts of the operands of the expression that is being written
+	vector<pair<const ParsedExpression *, string>> long_operands;
 	//! The target table of the DML statement that is being written, the names it is bound to, and the scope of the
 	//! statement - references to its columns are converted the way the table scan converts them
 	optional_ptr<SQLiteTableEntry> dml_target;
