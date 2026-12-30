@@ -1956,7 +1956,58 @@ string SQLiteSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 	}
 }
 
+static idx_t SQLiteCountOccurrences(const string &text, const string &part) {
+	idx_t count = 0;
+	for (auto position = text.find(part); position != string::npos; position = text.find(part, position + part.size())) {
+		count++;
+	}
+	return count;
+}
+
 string SQLiteSQLWriter::WriteExpression(const ParsedExpression &expr) {
+	//! The length above which a repeated operand is refused
+	static constexpr idx_t MAX_REPEATED_TEXT = 1048576;
+	vector<pair<const ParsedExpression *, string>> operands;
+	std::swap(operands, long_operands);
+	string result;
+	try {
+		result = WriteExpressionText(expr);
+	} catch (...) {
+		std::swap(operands, long_operands);
+		throw;
+	}
+	std::swap(operands, long_operands);
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		// a query also names a column after its expression
+		operands.clear();
+	}
+	for (auto &operand : operands) {
+		// how often the operands hold the text themselves
+		idx_t expected = 0;
+		for (auto &other : operands) {
+			if (other.second.size() >= operand.second.size()) {
+				expected += SQLiteCountOccurrences(other.second, operand.second);
+			}
+		}
+		// a rewrite that repeats its operand multiplies the text with every level of nesting
+		if (SQLiteCountOccurrences(result, operand.second) > expected) {
+			throw SQLitePushdownNotSupported("a long operand is written more than once");
+		}
+	}
+	if (result.size() > MAX_REPEATED_TEXT) {
+		// an expression that its parent writes again is one operand
+		auto written = std::any_of(long_operands.begin(), long_operands.end(),
+		                           [&](const pair<const ParsedExpression *, string> &operand) {
+			                           return operand.first == &expr;
+		                           });
+		if (!written) {
+			long_operands.emplace_back(&expr, result);
+		}
+	}
+	return result;
+}
+
+string SQLiteSQLWriter::WriteExpressionText(const ParsedExpression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONSTANT:
 		return WriteConstant(expr.Cast<ConstantExpression>().GetLiteral().ToValue());
