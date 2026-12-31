@@ -1,0 +1,302 @@
+# name: test/sql/remote_pushdown/remote_pushdown_join_keys.test
+# description: A join on converted columns is left to DuckDB unless SQLite can search a table by a plain column
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_join_keys.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_join_keys.db' AS s (TYPE SQLITE)
+
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE c(d DATE PRIMARY KEY, y INTEGER, k INTEGER)')
+
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE e(d DATE PRIMARY KEY, z INTEGER, k INTEGER)')
+
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE f(d DATE, w INTEGER)')
+
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE n(x NUMERIC, y INTEGER)')
+
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE r(x REAL, z INTEGER)')
+
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE p(k INTEGER PRIMARY KEY, w TEXT)')
+
+statement ok
+FROM sqlite_query(l, 'CREATE TABLE q(k TEXT PRIMARY KEY, v INTEGER)')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO c VALUES (''2020-01-01'', 1, 10), (''2020-01-02'', 2, 20), (''2020-01-03'', 3, 30)')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO e VALUES (''2020-01-02'', 5, 20), (''2020-01-03'', 6, 31), (''2020-01-04'', 7, 40)')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO f VALUES (''2020-01-03'', 8), (''2020-01-05'', 9)')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO n VALUES (1.5, 1), (2.5, 2), (3, 3)')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO r VALUES (2.5, 5), (3.0, 6), (4.5, 7)')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO p VALUES (1, ''one''), (2, ''two''), (3, ''three'')')
+
+statement ok
+FROM sqlite_query(l, 'INSERT INTO q VALUES (''2'', 20), (''3'', 30), (''4'', 40)')
+
+# the results are the same with and without remote pushdown
+foreach db l s
+
+query III
+SELECT c.d, c.y, e.z FROM {db}.c JOIN {db}.e ON c.d = e.d ORDER BY 1
+----
+2020-01-02	2	5
+2020-01-03	3	6
+
+query III
+SELECT c.d, c.y, e.z FROM {db}.c LEFT JOIN {db}.e ON c.d = e.d ORDER BY 1
+----
+2020-01-01	1	NULL
+2020-01-02	2	5
+2020-01-03	3	6
+
+query III
+SELECT d, c.y, e.z FROM {db}.c JOIN {db}.e USING (d) ORDER BY 1
+----
+2020-01-02	2	5
+2020-01-03	3	6
+
+query III
+SELECT d, c.y, f.w FROM {db}.c NATURAL JOIN {db}.f ORDER BY 1
+----
+2020-01-03	3	8
+
+query III
+SELECT c.d, c.y, e.z FROM {db}.c JOIN {db}.e ON c.d IS NOT DISTINCT FROM e.d ORDER BY 1
+----
+2020-01-02	2	5
+2020-01-03	3	6
+
+query III
+SELECT c.d, c.y, e.z FROM {db}.c JOIN {db}.e ON c.d = e.d AND c.k = e.k ORDER BY 1
+----
+2020-01-02	2	5
+
+query III
+SELECT n.x, n.y, r.z FROM {db}.n JOIN {db}.r ON n.x = r.x ORDER BY 1
+----
+2.5	2	5
+3.0	3	6
+
+query III
+SELECT n.x, n.y, r.z FROM {db}.n LEFT JOIN {db}.r ON n.x = r.x ORDER BY 1
+----
+1.5	1	NULL
+2.5	2	5
+3.0	3	6
+
+query III
+SELECT r.x, r.z, n.y FROM {db}.r LEFT JOIN {db}.n ON r.x = n.x ORDER BY 1
+----
+2.5	5	2
+3.0	6	3
+4.5	7	NULL
+
+query III
+SELECT c.d, c.y, e.z FROM {db}.c, {db}.e WHERE c.d = e.d ORDER BY 1
+----
+2020-01-02	2	5
+2020-01-03	3	6
+
+query III
+SELECT c.d, c.y, e.z FROM {db}.c CROSS JOIN {db}.e WHERE c.d = e.d AND c.k = e.k ORDER BY 1
+----
+2020-01-02	2	5
+
+query II
+SELECT c.d, c.y FROM {db}.c WHERE EXISTS (SELECT 1 FROM {db}.e WHERE e.d = c.d) ORDER BY 1
+----
+2020-01-02	2
+2020-01-03	3
+
+query III
+SELECT p.k, p.w, q.v FROM {db}.p LEFT JOIN {db}.q ON p.k = q.k ORDER BY 1
+----
+1	one	NULL
+2	two	20
+3	three	30
+
+query III
+SELECT p.k, p.w, q.v FROM {db}.p JOIN {db}.q ON p.k = q.k ORDER BY 1
+----
+2	two	20
+3	three	30
+
+query III
+SELECT e.d, e.z, a.d FROM {db}.e LEFT JOIN {db}.c a(y, d) ON e.z = a.d ORDER BY 1
+----
+2020-01-02	5	NULL
+2020-01-03	6	NULL
+2020-01-04	7	NULL
+
+endloop
+
+# SQLite compares two converted columns for every pair of rows, so DuckDB joins the tables
+query II
+EXPLAIN SELECT c.d, c.y, e.z FROM s.c JOIN s.e ON c.d = e.d
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT c.d, c.y, e.z FROM s.c LEFT JOIN s.e ON c.d = e.d
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT d, c.y, e.z FROM s.c JOIN s.e USING (d)
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT d, c.y, f.w FROM s.c NATURAL JOIN s.f
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT c.d, c.y, e.z FROM s.c JOIN s.e ON e.d IS NOT DISTINCT FROM c.d
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# a second condition on plain columns lets SQLite search either table
+query II
+EXPLAIN SELECT c.d, c.y, e.z FROM s.c JOIN s.e ON c.d = e.d AND c.k = e.k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*INNER JOIN.*
+
+# as does a plain column on one side of an INNER JOIN and on the right side of a LEFT JOIN
+query II
+EXPLAIN SELECT n.x, n.y, r.z FROM s.n JOIN s.r ON n.x = r.x
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*INNER JOIN.*
+
+query II
+EXPLAIN SELECT n.x, n.y, r.z FROM s.n LEFT JOIN s.r ON n.x = r.x
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*LEFT JOIN.*
+
+# the right table of a LEFT JOIN is the one SQLite searches
+query II
+EXPLAIN SELECT r.x, r.z, n.y FROM s.r LEFT JOIN s.n ON r.x = n.x
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# the WHERE clause joins the tables of an INNER JOIN as its condition does
+query II
+EXPLAIN SELECT c.d, c.y, e.z FROM s.c, s.e WHERE c.d = e.d
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT c.d, c.y, e.z FROM s.c CROSS JOIN s.e WHERE c.d = e.d AND c.k = e.k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*JOIN.*
+
+# behind a subquery the WHERE clause is again the one of the SELECT around it
+query II
+EXPLAIN SELECT count(*) FROM (SELECT y FROM s.c WHERE y > 0) x JOIN (s.c CROSS JOIN s.e) ON x.y = c.y WHERE c.d = e.d
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# an index cannot look up the rows of a correlated subquery by a converted column
+query II
+EXPLAIN SELECT c.d, c.y FROM s.c WHERE EXISTS (SELECT 1 FROM s.e WHERE e.d = c.d)
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT c.d, c.y FROM s.c WHERE EXISTS (SELECT 1 FROM s.e WHERE e.k = c.k)
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+statement ok
+FROM sqlite_query(l, 'CREATE INDEX e_k ON e(k)')
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_join_keys.db' AS s (TYPE SQLITE)
+
+query II
+EXPLAIN SELECT c.d, c.y FROM s.c WHERE EXISTS (SELECT 1 FROM s.e WHERE e.k = c.k)
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*EXISTS.*
+
+# a comparison that casts a column gives SQLite nothing to search by either
+query II
+EXPLAIN SELECT p.k, p.w, q.v FROM s.p LEFT JOIN s.q ON p.k = q.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT p.k, p.w, q.v FROM s.p JOIN s.q ON p.k = q.k
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*INNER JOIN.*
+
+# a column alias list gives the columns other names, such a join is written as before
+query II
+EXPLAIN SELECT e.d, e.z, a.d FROM s.e LEFT JOIN s.c a(y, d) ON e.z = a.d
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*LEFT JOIN.*
+
+# every column of an all_varchar attachment is read through a conversion
+statement ok
+SET sqlite_all_varchar = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_join_keys.db' AS v (TYPE SQLITE)
+
+query III
+SELECT c.k, c.y, e.z FROM v.c JOIN v.e ON c.k = e.k ORDER BY 1
+----
+20	2	5
+
+query II
+EXPLAIN SELECT c.k, c.y, e.z FROM v.c JOIN v.e ON c.k = e.k
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+statement ok
+SET sqlite_all_varchar = false
+
+# a CREATE TABLE AS is sent as a whole
+statement ok
+CREATE TABLE s.joined AS SELECT c.y, e.z FROM s.c JOIN s.e ON c.d = e.d
+
+statement ok
+CREATE TABLE s.found AS SELECT c.y FROM s.c WHERE EXISTS (SELECT 1 FROM s.e WHERE e.d = c.d)
+
+query I
+SELECT y FROM s.found ORDER BY 1
+----
+2
+3
+
+query II
+SELECT y, z FROM s.joined ORDER BY 1
+----
+2	5
+3	6

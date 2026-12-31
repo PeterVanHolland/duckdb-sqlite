@@ -32,6 +32,7 @@ class ViewCatalogEntry;
 class FunctionArgument;
 class FunctionExpression;
 class InsertQueryNode;
+class JoinRef;
 class OperatorExpression;
 class RecursiveCTENode;
 class SelectNode;
@@ -220,6 +221,13 @@ private:
 	string WriteSubquery(const SubqueryExpression &subquery);
 	//! Verify that SQLite can evaluate a (correlated) subquery efficiently
 	void VerifyCorrelatedSubquery(const QueryNode &node);
+	//! The one table among the tables that a column reference reads (nullptr if there is none or more than one)
+	optional_ptr<SQLiteTableEntry> FindColumnTable(const ColumnRefExpression &column_ref,
+	                                               const vector<reference<const BaseTableRef>> &tables);
+	//! Whether the table scan reads the column of the table through a conversion
+	bool IsConvertedColumn(SQLiteTableEntry &table, const Identifier &column);
+	//! Verify that SQLite can search one side of an INNER or LEFT JOIN by a column that is read as it is stored
+	void VerifyJoinKeys(const JoinRef &join);
 	string WriteDisjunction(const ConjunctionExpression &disjunction);
 	//! result_value: the cast is in the select list of the result (see result_value)
 	string WriteCast(const ParsedExpression &child, const LogicalType &target_type, bool try_cast,
@@ -243,6 +251,8 @@ private:
 	bool statement_mode;
 	//! The CTE names visible at the current position in the query
 	vector<reference<const CommonTableExpressionMap>> cte_scopes;
+	//! The WHERE clause of the SELECT whose FROM clause is being written (if any)
+	optional_ptr<const ParsedExpression> from_filter;
 	//! The tables in scope at the current position in the query (e.g. the FROM clause of the enclosing SELECT)
 	vector<vector<reference<const unique_ptr<TableRef>>>> table_scopes;
 	//! Cache of inferred expression types
