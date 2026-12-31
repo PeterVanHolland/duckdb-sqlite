@@ -1496,6 +1496,15 @@ static string SQLiteComparisonOperator(ExpressionType type) {
 	}
 }
 
+//! Whether SQLite compares a value of a type with one of the target type as numbers
+static bool SQLiteIsNumericComparison(const LogicalType &type, const LogicalType &target) {
+	auto repr = SQLiteGetRepresentation(type);
+	auto target_repr = SQLiteGetRepresentation(target);
+	return (repr == SQLiteRepresentation::INTEGER || repr == SQLiteRepresentation::REAL) &&
+	       (target_repr == SQLiteRepresentation::INTEGER || target_repr == SQLiteRepresentation::REAL) &&
+	       type.id() != LogicalTypeId::BOOLEAN && target.id() != LogicalTypeId::BOOLEAN;
+}
+
 vector<string> SQLiteSQLWriter::WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands) {
 	vector<Value> values(operands.size());
 	vector<bool> is_constant(operands.size());
@@ -1532,11 +1541,7 @@ vector<string> SQLiteSQLWriter::WriteComparisonOperands(const vector<reference<c
 			continue;
 		}
 		auto expr_str = WriteExpression(operands[i].get());
-		auto repr = SQLiteGetRepresentation(types[i]);
-		bool numeric = (repr == SQLiteRepresentation::INTEGER || repr == SQLiteRepresentation::REAL) &&
-		               (target_repr == SQLiteRepresentation::INTEGER || target_repr == SQLiteRepresentation::REAL) &&
-		               types[i].id() != LogicalTypeId::BOOLEAN && target.id() != LogicalTypeId::BOOLEAN;
-		if (types[i] == target || numeric) {
+		if (types[i] == target || SQLiteIsNumericComparison(types[i], target)) {
 			// SQLite compares integers and reals by their numeric value
 			result.push_back(expr_str);
 		} else {
@@ -1844,26 +1849,6 @@ void SQLiteSQLWriter::VerifyCorrelatedSubquery(const QueryNode &node) {
 	vector<reference<const BaseTableRef>> tables;
 	bool only_base_tables = true;
 	CollectScopeTables(*select.from_table, tables, only_base_tables);
-	auto inner_table = [&](const ColumnRefExpression &column_ref) -> optional_ptr<SQLiteTableEntry> {
-		auto &names = column_ref.ColumnNames();
-		optional_ptr<SQLiteTableEntry> result;
-		for (auto &base : tables) {
-			auto table = LookupTable(base.get());
-			if (!table || !table->ColumnExists(names.back())) {
-				continue;
-			}
-			auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
-			if (names.size() >= 2 && names[names.size() - 2] != binding) {
-				continue;
-			}
-			if (result) {
-				// ambiguous
-				return nullptr;
-			}
-			result = table;
-		}
-		return result;
-	};
 	auto is_outer = [&](const ParsedExpression &expr) {
 		if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
 			return false;
@@ -1896,13 +1881,142 @@ void SQLiteSQLWriter::VerifyCorrelatedSubquery(const QueryNode &node) {
 				continue;
 			}
 			auto &column_ref = pair.first->Cast<ColumnRefExpression>();
-			auto table = inner_table(column_ref);
-			if (table && SQLiteIsIndexedColumn(context, *table, column_ref.GetColumnName())) {
+			auto table = FindColumnTable(column_ref, tables);
+			if (table && SQLiteIsIndexedColumn(context, *table, column_ref.GetColumnName()) &&
+			    (statement_mode || create_table_as || !IsConvertedColumn(*table, column_ref.GetColumnName()))) {
+				// an index holds the column as it is stored, a view and a CREATE TABLE AS are written as they are
 				return;
 			}
 		}
 	}
 	throw SQLitePushdownNotSupported("correlated subquery without an index on the correlated column");
+}
+
+optional_ptr<SQLiteTableEntry> SQLiteSQLWriter::FindColumnTable(const ColumnRefExpression &column_ref,
+                                                                const vector<reference<const BaseTableRef>> &tables) {
+	auto &names = column_ref.ColumnNames();
+	optional_ptr<SQLiteTableEntry> result;
+	for (auto &base : tables) {
+		auto table = LookupTable(base.get());
+		if (!table || !table->ColumnExists(names.back())) {
+			continue;
+		}
+		auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
+		if (names.size() >= 2 && names[names.size() - 2] != binding) {
+			continue;
+		}
+		if (result) {
+			// ambiguous
+			return nullptr;
+		}
+		result = table;
+	}
+	return result;
+}
+
+bool SQLiteSQLWriter::IsConvertedColumn(SQLiteTableEntry &table, const Identifier &column) {
+	return !SQLiteColumnRead(table, table.GetColumn(column), WriteIdentifier(column)).empty();
+}
+
+void SQLiteSQLWriter::VerifyJoinKeys(const JoinRef &join) {
+	if (statement_mode || create_table_as || (join.type != JoinType::INNER && join.type != JoinType::LEFT)) {
+		// a view and a CREATE TABLE AS are written as they are
+		return;
+	}
+	vector<reference<const BaseTableRef>> left_tables;
+	vector<reference<const BaseTableRef>> right_tables;
+	bool only_base_tables = true;
+	CollectScopeTables(*join.left, left_tables, only_base_tables);
+	CollectScopeTables(*join.right, right_tables, only_base_tables);
+	auto renames_columns = [](const vector<reference<const BaseTableRef>> &tables) {
+		for (auto &base : tables) {
+			if (!base.get().column_name_alias.empty()) {
+				return true;
+			}
+		}
+		return false;
+	};
+	if (!only_base_tables || renames_columns(left_tables) || renames_columns(right_tables)) {
+		return;
+	}
+	// SQLite searches the right table of a LEFT JOIN or either table of an INNER JOIN by a column that is read as it
+	// is stored, and compares a converted or cast column for every pair of rows
+	bool converted_keys = false;
+	auto searchable = [&](SQLiteTableEntry &left, const Identifier &left_column, SQLiteTableEntry &right,
+	                      const Identifier &right_column) {
+		auto &left_type = left.GetColumn(left_column).Type();
+		auto &right_type = right.GetColumn(right_column).Type();
+		LogicalType target;
+		if (!BoundComparisonExpression::TryBindComparison(context, left_type, right_type, target,
+		                                                  ExpressionType::COMPARE_EQUAL)) {
+			return false;
+		}
+		// a column that the comparison casts is not read as it is stored either
+		auto plain = [&](SQLiteTableEntry &table, const Identifier &column, const LogicalType &type) {
+			return !IsConvertedColumn(table, column) && (type == target || SQLiteIsNumericComparison(type, target));
+		};
+		if (plain(right, right_column, right_type) ||
+		    (join.type == JoinType::INNER && plain(left, left_column, left_type))) {
+			return true;
+		}
+		converted_keys = true;
+		return false;
+	};
+	vector<reference<const ParsedExpression>> conditions;
+	if (join.condition) {
+		conditions.push_back(*join.condition);
+	}
+	if (join.type == JoinType::INNER && from_filter) {
+		// the WHERE clause joins the tables of an INNER JOIN as its condition does
+		conditions.push_back(*from_filter);
+	}
+	for (auto &condition : conditions) {
+		for (auto &conjunct : SQLiteGetConjuncts(condition.get())) {
+			auto &expr = conjunct.get();
+			if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL &&
+			    expr.GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+				continue;
+			}
+			auto &comparison = expr.Cast<ComparisonExpression>();
+			if (comparison.Left().GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    comparison.Right().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				continue;
+			}
+			for (auto pair : {std::make_pair(&comparison.Left(), &comparison.Right()),
+			                  std::make_pair(&comparison.Right(), &comparison.Left())}) {
+				auto &left_ref = pair.first->Cast<ColumnRefExpression>();
+				auto &right_ref = pair.second->Cast<ColumnRefExpression>();
+				auto left = FindColumnTable(left_ref, left_tables);
+				auto right = FindColumnTable(right_ref, right_tables);
+				if (left && right && searchable(*left, left_ref.GetColumnName(), *right, right_ref.GetColumnName())) {
+					return;
+				}
+			}
+		}
+	}
+	auto shared_columns = join.using_columns;
+	if (join.ref_type == JoinRefType::NATURAL) {
+		for (auto &base : right_tables) {
+			auto table = LookupTable(base.get());
+			if (!table) {
+				continue;
+			}
+			for (auto &column : table->GetColumns().Logical()) {
+				shared_columns.push_back(column.Name());
+			}
+		}
+	}
+	for (auto &column : shared_columns) {
+		ColumnRefExpression column_ref(column);
+		auto left = FindColumnTable(column_ref, left_tables);
+		auto right = FindColumnTable(column_ref, right_tables);
+		if (left && right && searchable(*left, column, *right, column)) {
+			return;
+		}
+	}
+	if (converted_keys) {
+		throw SQLitePushdownNotSupported("join without a column that SQLite can search a table by");
+	}
 }
 
 string SQLiteSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
@@ -3599,6 +3713,7 @@ string SQLiteSQLWriter::WriteTableRef(const TableRef &ref) {
 	case TableReferenceType::BASE_TABLE:
 		return WriteBaseTableRef(ref.Cast<BaseTableRef>());
 	case TableReferenceType::JOIN: {
+		VerifyJoinKeys(ref.Cast<JoinRef>());
 		auto &join = ref.Cast<JoinRef>();
 		if (!join.alias.empty() || !join.column_name_alias.empty()) {
 			throw SQLitePushdownNotSupported("aliased join");
@@ -4273,7 +4388,10 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 		}
 	}
 	if (node.from_table && node.from_table->type != TableReferenceType::EMPTY_FROM) {
+		auto outer_filter = from_filter;
+		from_filter = node.where_clause.get();
 		result += " FROM " + WriteTableRef(*node.from_table);
+		from_filter = outer_filter;
 	}
 	if (node.where_clause) {
 		result += " WHERE " + WriteCondition(*node.where_clause);
