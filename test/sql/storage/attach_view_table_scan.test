@@ -1,0 +1,187 @@
+# name: test/sql/storage/attach_view_table_scan.test
+# description: The views that DuckDB evaluates are scanned with the tables, for EXPORT DATABASE and the column listings
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_view_table_scan.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.a (i INTEGER)
+
+statement ok
+INSERT INTO s.a VALUES (1), (2)
+
+# SQLite creates a view before the view that it reads
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW w (p, q) AS SELECT x, x * 2 FROM v')
+
+statement ok
+CREATE VIEW s.v AS SELECT i + 1 AS x FROM s.a
+
+# a table function of DuckDB is no reason to leave a view out
+statement ok
+CREATE VIEW s.r AS SELECT range AS n FROM range(3)
+
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW u AS SELECT i FROM a UNION ALL SELECT i + 10 FROM a')
+
+# a view that only SQLite evaluates reads through sqlite_query, it has no query for another database
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW only_sqlite AS SELECT strftime(''%Y'', ''2020-01-01'') AS y FROM a')
+
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW over_sqlite AS SELECT y FROM only_sqlite')
+
+statement ok
+CREATE VIEW s.nested AS SELECT * FROM (SELECT * FROM sqlite_query('s', 'SELECT i FROM a'))
+
+query I
+SELECT y FROM s.over_sqlite LIMIT 1
+----
+2020
+
+query III
+SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_catalog = 's' ORDER BY ALL
+----
+a	i	BIGINT
+r	n	BIGINT
+u	i	BIGINT
+v	x	BIGINT
+w	p	BIGINT
+w	q	BIGINT
+
+query II
+SELECT table_name, column_name FROM duckdb_columns() WHERE database_name = 's' ORDER BY ALL
+----
+a	i
+r	n
+u	i
+v	x
+w	p
+w	q
+
+query IT
+SELECT name, column_names FROM (SHOW ALL TABLES) WHERE database = 's' ORDER BY ALL
+----
+a	[i]
+r	[n]
+u	[i]
+v	[x]
+w	[p, q]
+
+# the listings of tables and of views are as before
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's'
+----
+a
+
+query I
+SELECT view_name FROM duckdb_views() WHERE database_name = 's' ORDER BY ALL
+----
+nested
+only_sqlite
+over_sqlite
+r
+u
+v
+w
+
+query II
+SELECT table_name, table_type FROM information_schema.tables WHERE table_catalog = 's' ORDER BY ALL
+----
+a	BASE TABLE
+nested	VIEW
+only_sqlite	VIEW
+over_sqlite	VIEW
+r	VIEW
+u	VIEW
+v	VIEW
+w	VIEW
+
+statement ok
+USE s
+
+statement ok
+EXPORT DATABASE '{TEST_DIR}/attach_view_table_scan_export'
+
+statement ok
+USE memory
+
+query I
+SELECT line
+FROM read_csv('{TEST_DIR}/attach_view_table_scan_export/schema.sql', header = false, sep = '|', quote = '',
+              columns = {'line': 'VARCHAR'})
+WHERE line LIKE 'CREATE VIEW%'
+----
+CREATE VIEW v AS SELECT (i + 1) AS x FROM a;
+CREATE VIEW r AS SELECT "range" AS n FROM "range"(3);
+CREATE VIEW u AS (SELECT i FROM a) UNION ALL (SELECT (i + 10) FROM a);
+CREATE VIEW w (p, q) AS SELECT x, (x * 2) FROM v;
+
+# a view that reads a view of the current database is loaded with the names of that database
+statement ok
+ATTACH '{TEST_DIR}/attach_view_table_scan_other.db' AS other (TYPE SQLITE)
+
+statement ok
+CREATE TABLE other.x (i INTEGER)
+
+statement ok
+INSERT INTO other.x VALUES (7)
+
+statement ok
+CREATE VIEW other.y AS SELECT i * 1.5 AS j FROM other.x
+
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW x AS SELECT j FROM y')
+
+statement ok
+USE other
+
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 's'
+----
+6
+
+query RT
+SELECT j, typeof(j) FROM other.y
+----
+10.5	DECIMAL(21,1)
+
+statement ok
+COMMIT
+
+statement ok
+USE memory
+
+# a view that cannot be bound is left out, the search for similar names scans the tables while it is loaded
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW stale AS SELECT i FROM old')
+
+# and views that read each other, which DuckDB would bind without end
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW c1 AS SELECT * FROM c2')
+
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW c2 AS SELECT * FROM c1')
+
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW over_cycle AS SELECT * FROM c1')
+
+# SQLite does not reach the view that reads itself behind a table function of DuckDB
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW self AS SELECT self.* FROM range(1), self')
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 's'
+----
+6
+
+statement error
+SELECT * FROM s.missing
+----
+does not exist

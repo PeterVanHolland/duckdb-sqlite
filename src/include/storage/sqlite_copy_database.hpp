@@ -11,6 +11,9 @@
 #include "duckdb/common/common.hpp"
 
 namespace duckdb {
+class CatalogEntry;
+class ClientContext;
+class SchemaCatalogEntry;
 struct DBConfig;
 
 //! COPY FROM DATABASE with a SQLite database as the target, or from a SQLite database into a DuckDB database.
@@ -19,6 +22,8 @@ struct DBConfig;
 //! cannot be converted) still fail it.
 struct SQLiteCopyDatabase {
 	static void Register(DBConfig &config);
+	//! The views of a SQLite database that another database can create from their stored queries, in that order
+	static vector<reference<CatalogEntry>> GetPortableViews(ClientContext &context, SchemaCatalogEntry &schema);
 };
 
 } // namespace duckdb

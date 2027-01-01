@@ -1,4 +1,5 @@
 #include "storage/sqlite_schema_entry.hpp"
+#include "storage/sqlite_copy_database.hpp"
 #include "storage/sqlite_table_entry.hpp"
 #include "storage/sqlite_transaction.hpp"
 #include "duckdb/catalog/dependency_list.hpp"
@@ -333,6 +334,18 @@ void SQLiteSchemaEntry::Alter(CatalogTransaction catalog_transaction, AlterInfo 
 	transaction.ClearTableEntry(info.GetQualifiedName().Name().GetIdentifierName());
 }
 
+//! The lookups of the table scan of this thread for its views
+struct SQLiteScanLookups {
+	//! DuckDB does not bind a view over more views than this
+	static constexpr idx_t MAX_DEPTH = 500;
+
+	//! The entries that are being looked up or were not found
+	vector<pair<reference<SQLiteSchemaEntry>, string>> entries;
+	//! The number of lookups in progress
+	idx_t depth = 0;
+};
+static thread_local optional_ptr<SQLiteScanLookups> scan_lookups;
+
 void SQLiteSchemaEntry::Scan(ClientContext &context, CatalogType type,
                              const std::function<void(CatalogEntry &)> &callback) {
 	auto &transaction = SQLiteTransaction::Get(context, catalog);
@@ -353,6 +366,24 @@ void SQLiteSchemaEntry::Scan(ClientContext &context, CatalogType type,
 	}
 	for (auto &entry_name : entries) {
 		callback(*GetEntry(GetCatalogTransaction(context), type, Identifier(entry_name)));
+	}
+	if (type != CatalogType::TABLE_ENTRY || scan_lookups) {
+		// a view that fails to bind makes DuckDB scan the tables for similar names
+		return;
+	}
+	// DuckDB reads the views of a schema with its tables
+	SQLiteScanLookups lookups;
+	vector<reference<CatalogEntry>> views;
+	scan_lookups = lookups;
+	try {
+		views = SQLiteCopyDatabase::GetPortableViews(context, *this);
+	} catch (...) {
+		scan_lookups = nullptr;
+		throw;
+	}
+	scan_lookups = nullptr;
+	for (auto &view : views) {
+		callback(view);
 	}
 }
 void SQLiteSchemaEntry::Scan(CatalogType type, const std::function<void(CatalogEntry &)> &callback) {
@@ -386,8 +417,37 @@ optional_ptr<CatalogEntry> SQLiteSchemaEntry::LookupEntry(CatalogTransaction tra
 	switch (lookup_info.GetCatalogType()) {
 	case CatalogType::INDEX_ENTRY:
 	case CatalogType::TABLE_ENTRY:
-	case CatalogType::VIEW_ENTRY:
-		return sqlite_transaction.GetCatalogEntry(transaction.GetContext(), lookup_info.GetEntryName());
+	case CatalogType::VIEW_ENTRY: {
+		auto &name = lookup_info.GetEntryName();
+		if (!scan_lookups) {
+			return sqlite_transaction.GetCatalogEntry(transaction.GetContext(), name);
+		}
+		// a view that reads itself or a long chain of views is not loaded inside its own load
+		auto &lookups = scan_lookups->entries;
+		if (scan_lookups->depth >= SQLiteScanLookups::MAX_DEPTH) {
+			return nullptr;
+		}
+		for (auto &lookup : lookups) {
+			if (&lookup.first.get() == this && StringUtil::CIEquals(lookup.second, name)) {
+				return nullptr;
+			}
+		}
+		auto position = lookups.size();
+		lookups.emplace_back(*this, name);
+		scan_lookups->depth++;
+		optional_ptr<CatalogEntry> entry;
+		try {
+			entry = sqlite_transaction.GetCatalogEntry(transaction.GetContext(), name);
+		} catch (...) {
+			scan_lookups->depth--;
+			throw;
+		}
+		scan_lookups->depth--;
+		if (entry) {
+			lookups.erase_at(position);
+		}
+		return entry;
+	}
 	default:
 		return nullptr;
 	}
