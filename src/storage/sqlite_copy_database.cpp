@@ -39,6 +39,7 @@
 #include "sqlite_stmt.hpp"
 #include "sqlite_utils.hpp"
 #include "storage/sqlite_catalog.hpp"
+#include "storage/sqlite_check_writer.hpp"
 #include "storage/sqlite_schema_entry.hpp"
 #include "storage/sqlite_table_entry.hpp"
 #include "storage/sqlite_transaction.hpp"
@@ -549,7 +550,8 @@ private:
 		for (auto &constraint : constraints) {
 			switch (constraint->type) {
 			case ConstraintType::CHECK:
-				if (!IsPortableCondition(*constraint->Cast<CheckConstraint>().expression, table.GetColumns())) {
+				if (!IsPortableCondition(*constraint->Cast<CheckConstraint>().expression, table.GetColumns()) ||
+				    !IsWritableConstraint(*info, *constraint)) {
 					WarnConstraint(name, *constraint, "SQLite can evaluate it differently");
 					break;
 				}
@@ -582,6 +584,16 @@ private:
 			}
 		}
 		TryCreate("table", name, GetCreateTableSQL(context, *info));
+	}
+
+	//! Whether the writer has a form of the constraint, it refuses what SQLite evaluates by other rules
+	bool IsWritableConstraint(const CreateTableInfo &info, const Constraint &constraint) {
+		try {
+			WriteSQLiteCheckConstraint(context, info, constraint);
+		} catch (BinderException &) {
+			return false;
+		}
+		return true;
 	}
 
 	void TryCreateFromSource(const string &type, const string &name, const string &sql) {

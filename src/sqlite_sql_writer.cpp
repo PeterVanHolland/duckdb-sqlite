@@ -1000,7 +1000,7 @@ static bool SQLiteIsIntegerSubtype(const LogicalType &source, const LogicalType 
 //! The shortest literal of a double that reads back as the double - and whether SQLite reads it exactly: it computes
 //! digits / 10^e (or digits * 10^e), which is only rounded once if both are exact doubles (without long doubles that
 //! are wider than doubles, e.g. on arm64)
-static string SQLiteWriteDouble(double value, bool &exact) {
+string SQLiteWriteDouble(double value, bool &exact) {
 	exact = true;
 	if (std::isinf(value)) {
 		// SQLite reads literals beyond the range of doubles as infinity
@@ -1472,7 +1472,7 @@ optional_ptr<const ColumnDefinition> SQLiteSQLWriter::ResolveTargetColumn(const 
 	return &dml_target->GetColumn(column_name);
 }
 
-static string SQLiteComparisonOperator(ExpressionType type) {
+string SQLiteComparisonOperator(ExpressionType type) {
 	switch (type) {
 	case ExpressionType::COMPARE_EQUAL:
 		return "=";

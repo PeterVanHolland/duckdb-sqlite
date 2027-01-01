@@ -92,6 +92,7 @@ CREATE TABLE constraints_t (
 	CHECK (a > 0 AND b BETWEEN 0 AND 10),
 	CHECK (t IN ('x', 'y') OR t IS NULL),
 	CHECK (a / 2 > 0.4),
+	CHECK (a IN (1, 2.5)),
 	CHECK (n > 9),
 	CHECK (dt < DATE '2030-01-01'),
 	CHECK (regexp_matches(t, 'x')))
@@ -211,6 +212,7 @@ column "bad_seq" of table "defaults_t" is copied without its default value
 column "nc" of table "constraints_t" is copied without its collation
 generated column "g" of table "generated_t" is copied as a regular column
 table "constraints_t" is copied without the constraint CHECK(((a / 2) > 0.4))
+table "constraints_t" is copied without the constraint CHECK((a IN (1, 2.5)))
 table "constraints_t" is copied without the constraint CHECK((dt < CAST('2030-01-01' AS DATE)))
 table "constraints_t" is copied without the constraint CHECK((n > 9))
 table "constraints_t" is copied without the constraint CHECK(regexp_matches(t, 'x'))
