@@ -1,0 +1,442 @@
+# name: test/sql/remote_pushdown/remote_pushdown_flattened_width.test
+# description: A chain of CTEs or subqueries that makes SQLite copy a column expression too often is left to DuckDB
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_flattened_width.db' AS l (TYPE SQLITE)
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_flattened_width.db' AS s (TYPE SQLITE)
+
+statement ok
+FROM sqlite_query('l', 'CREATE TABLE t(d DOUBLE)')
+
+statement ok
+FROM sqlite_query('l', 'INSERT INTO t VALUES (1.5), (3.0)')
+
+statement ok
+FROM sqlite_query('l', 'CREATE TABLE big(i BIGINT)')
+
+statement ok
+FROM sqlite_query('l', 'INSERT INTO big VALUES (4611686018427387904)')
+
+statement ok
+FROM sqlite_query('l', 'CREATE VIEW wide AS SELECT
+d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d +
+d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d +
+d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d +
+d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d + d
+AS x FROM t')
+
+# every step reads the column of the step before four times, in SQLite the column of c9 would hold 262144 references
+foreach db l s
+
+query I
+WITH c1 AS (SELECT d + d + d + d AS v FROM {db}.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7),
+     c9 AS (SELECT v + v + v + v AS v FROM c8)
+SELECT sum(v) AS r FROM c9
+----
+1179648.0
+
+query I
+SELECT sum(v) AS r FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v
+AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM
+(SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT d + d + d + d AS v FROM
+{db}.t)))))))))
+----
+1179648.0
+
+endloop
+
+# eight steps stay below the limit and are pushed down, a query with a ninth is left to DuckDB
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7)
+SELECT sum(v) AS r FROM c8
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7),
+     c9 AS (SELECT v + v + v + v AS v FROM c8)
+SELECT sum(v) AS r FROM c9
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT sum(v) AS r FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v
+AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM
+(SELECT v + v + v + v AS v FROM (SELECT d + d + d + d AS v FROM s.t))))))))
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN SELECT sum(v) AS r FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v
+AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM
+(SELECT v + v + v + v AS v FROM (SELECT v + v + v + v AS v FROM (SELECT d + d + d + d AS v FROM s.t)))))))))
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# the entries of the last SELECT count too
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7)
+SELECT v + v + v + v AS r FROM c8
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# a subquery inside an entry is copied with the entry
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     w AS (SELECT coalesce((SELECT v FROM c2 LIMIT 1), (SELECT 0)) AS v FROM s.t)
+SELECT v + v + v + v AS r FROM w
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7),
+     w AS (SELECT coalesce((SELECT v FROM c8 LIMIT 1), (SELECT 0)) AS v FROM s.t)
+SELECT v + v + v + v AS r FROM w
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# each entry counts on its own, and a subquery of a join condition does not widen the FROM clause around it
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7)
+SELECT (SELECT v FROM c8 LIMIT 1) AS a, (SELECT v FROM c8 LIMIT 1) AS b FROM s.t
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7)
+SELECT a.d + a.d + a.d + a.d AS r FROM s.t AS a JOIN s.t AS b ON a.d < (SELECT max(v) FROM c8)
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+# a subquery beside a wide item of the same FROM clause starts its own count
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7)
+SELECT sum(a.v) AS r FROM c8 AS a JOIN (SELECT d + d + d + d AS v FROM s.t) AS b ON b.v > 0
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+# a SELECT whose aliases are expanded is written from a copy of itself and of its CTEs
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7),
+     c9 AS (SELECT v + v + v + v AS v FROM c8)
+SELECT v AS x, x FROM c9
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# SQLite computes a CTE that the user materializes once, the count starts again behind it
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS MATERIALIZED (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7),
+     c9 AS (SELECT v + v + v + v AS v FROM c8),
+     c10 AS (SELECT v + v + v + v AS v FROM c9)
+SELECT sum(v) AS r FROM c10
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+# the arms of a UNION ALL and the sides of a join bring their columns along
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1 UNION ALL SELECT v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7),
+     c9 AS (SELECT v + v + v + v AS v FROM c8)
+SELECT sum(v) AS r FROM c9
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT p.v + p.v + p.v + p.v AS v FROM c1 AS p JOIN s.t AS b ON b.d > 2),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7),
+     c9 AS (SELECT v + v + v + v AS v FROM c8)
+SELECT sum(v) AS r FROM c9
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# a star stands for the columns below it
+query II
+EXPLAIN WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT * FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7),
+     c9 AS (SELECT v + v + v + v AS v FROM c8),
+     c10 AS (SELECT v + v + v + v AS v FROM c9)
+SELECT sum(v) AS r FROM c10
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+# the qualifier of a column is part of its reference, eight steps with qualified names are pushed down
+query II
+EXPLAIN WITH c1 AS (SELECT p.d + p.d + p.d + p.d AS v FROM s.t AS p),
+     c2 AS (SELECT p.v + p.v + p.v + p.v AS v FROM c1 AS p),
+     c3 AS (SELECT p.v + p.v + p.v + p.v AS v FROM c2 AS p),
+     c4 AS (SELECT p.v + p.v + p.v + p.v AS v FROM c3 AS p),
+     c5 AS (SELECT p.v + p.v + p.v + p.v AS v FROM c4 AS p),
+     c6 AS (SELECT p.v + p.v + p.v + p.v AS v FROM c5 AS p),
+     c7 AS (SELECT p.v + p.v + p.v + p.v AS v FROM c6 AS p),
+     c8 AS (SELECT p.v + p.v + p.v + p.v AS v FROM c7 AS p)
+SELECT sum(p.v) AS r FROM c8 AS p
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+# the references are counted in the written text, a division is written with its operands twice
+query II
+EXPLAIN WITH c1 AS (SELECT d / d * d AS v FROM s.t),
+     c2 AS (SELECT v / v * v AS v FROM c1),
+     c3 AS (SELECT v / v * v AS v FROM c2),
+     c4 AS (SELECT v / v * v AS v FROM c3),
+     c5 AS (SELECT v / v * v AS v FROM c4),
+     c6 AS (SELECT v / v * v AS v FROM c5)
+SELECT sum(v) AS r FROM c6
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN WITH c1 AS (SELECT d / d * d AS v FROM s.t),
+     c2 AS (SELECT v / v * v AS v FROM c1),
+     c3 AS (SELECT v / v * v AS v FROM c2),
+     c4 AS (SELECT v / v * v AS v FROM c3),
+     c5 AS (SELECT v / v * v AS v FROM c4),
+     c6 AS (SELECT v / v * v AS v FROM c5),
+     c7 AS (SELECT v / v * v AS v FROM c6)
+SELECT sum(v) AS r FROM c7
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+foreach db l s
+
+query I
+WITH c1 AS (SELECT d / d * d AS v FROM {db}.t),
+     c2 AS (SELECT v / v * v AS v FROM c1),
+     c3 AS (SELECT v / v * v AS v FROM c2),
+     c4 AS (SELECT v / v * v AS v FROM c3),
+     c5 AS (SELECT v / v * v AS v FROM c4),
+     c6 AS (SELECT v / v * v AS v FROM c5),
+     c7 AS (SELECT v / v * v AS v FROM c6)
+SELECT sum(v) AS r FROM c7
+----
+4.5
+
+endloop
+
+# so does a view, whose column of 100 references is read four times by each step
+query II
+EXPLAIN WITH a AS (SELECT x + x + x + x AS y FROM s.wide),
+     b AS (SELECT y + y + y + y AS z FROM a),
+     c AS (SELECT z + z + z + z AS w FROM b),
+     e AS (SELECT w + w + w + w AS u FROM c)
+SELECT sum(u) AS r FROM e
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*
+
+query II
+EXPLAIN WITH a AS (SELECT x + x + x + x AS y FROM s.wide),
+     b AS (SELECT y + y + y + y AS z FROM a),
+     c AS (SELECT z + z + z + z AS w FROM b),
+     e AS (SELECT w + w + w + w AS u FROM c),
+     f AS (SELECT u + u + u + u AS q FROM e)
+SELECT sum(q) AS r FROM f
+----
+physical_plan	<!REGEX>:(?s).*Sqlite Query.*
+
+foreach db l s
+
+query I
+WITH a AS (SELECT x + x + x + x AS y FROM {db}.wide),
+     b AS (SELECT y + y + y + y AS z FROM a),
+     c AS (SELECT z + z + z + z AS w FROM b),
+     e AS (SELECT w + w + w + w AS u FROM c),
+     f AS (SELECT u + u + u + u AS q FROM e)
+SELECT sum(q) AS r FROM f
+----
+460800.0
+
+# DuckDB leaves out a column that no reader uses and filters the rows first, here the column would overflow
+query I
+WITH c1 AS (SELECT i + i + i + i AS v FROM {db}.big),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7),
+     c9 AS (SELECT v + v + v + v AS v FROM c8)
+SELECT count(*) FROM c9
+----
+1
+
+query I
+WITH c1 AS (SELECT i, i + i + i + i AS v FROM {db}.big),
+     c2 AS (SELECT i, v + v + v + v AS v FROM c1),
+     c3 AS (SELECT i, v + v + v + v AS v FROM c2),
+     c4 AS (SELECT i, v + v + v + v AS v FROM c3),
+     c5 AS (SELECT i, v + v + v + v AS v FROM c4),
+     c6 AS (SELECT i, v + v + v + v AS v FROM c5),
+     c7 AS (SELECT i, v + v + v + v AS v FROM c6),
+     c8 AS (SELECT i, v + v + v + v AS v FROM c7),
+     c9 AS (SELECT i, v + v + v + v AS v FROM c8)
+SELECT v FROM c9 WHERE i < 0
+----
+
+endloop
+
+# a view is stored as it was written and read by DuckDB
+statement ok
+CREATE VIEW s.chain AS
+WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7),
+     c9 AS (SELECT v + v + v + v AS v FROM c8)
+SELECT sum(v) AS r FROM c9
+
+query I
+SELECT sql LIKE '%"c8"%' FROM sqlite_query('l', 'SELECT sql FROM sqlite_master WHERE name = ''chain''')
+----
+false
+
+foreach db l s
+
+query I
+SELECT * FROM {db}.chain
+----
+1179648.0
+
+endloop
+
+# so does a CREATE TABLE AS
+statement ok
+CREATE TABLE s.stored AS
+WITH c1 AS (SELECT d + d + d + d AS v FROM s.t),
+     c2 AS (SELECT v + v + v + v AS v FROM c1),
+     c3 AS (SELECT v + v + v + v AS v FROM c2),
+     c4 AS (SELECT v + v + v + v AS v FROM c3),
+     c5 AS (SELECT v + v + v + v AS v FROM c4),
+     c6 AS (SELECT v + v + v + v AS v FROM c5),
+     c7 AS (SELECT v + v + v + v AS v FROM c6),
+     c8 AS (SELECT v + v + v + v AS v FROM c7),
+     c9 AS (SELECT v + v + v + v AS v FROM c8)
+SELECT sum(v) AS r FROM c9
+
+query I
+SELECT * FROM l.stored
+----
+1179648.0
+
+# a CREATE TABLE AS that SQLite runs as a whole has no other route and is sent as before
+statement ok
+CREATE TABLE s.whole AS
+WITH c1 AS (SELECT d > 0 AS v FROM s.t),
+     c2 AS (SELECT v AND v AND v AND v AS v FROM c1),
+     c3 AS (SELECT v AND v AND v AND v AS v FROM c2),
+     c4 AS (SELECT v AND v AND v AND v AS v FROM c3),
+     c5 AS (SELECT v AND v AND v AND v AS v FROM c4),
+     c6 AS (SELECT v AND v AND v AND v AS v FROM c5),
+     c7 AS (SELECT v AND v AND v AND v AS v FROM c6),
+     c8 AS (SELECT v AND v AND v AND v AS v FROM c7),
+     c9 AS (SELECT v AND v AND v AND v AS v FROM c8),
+     c10 AS (SELECT v AND v AND v AND v AS v FROM c9)
+SELECT v FROM c10
+
+query II
+SELECT count(*), sum(v) FROM l.whole
+----
+2	2

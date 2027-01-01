@@ -116,6 +116,7 @@ private:
 	string WriteViewRef(const BaseTableRef &ref, ViewCatalogEntry &view);
 	optional_ptr<SQLiteTableEntry> LookupTable(const QualifiedName &qualified_name);
 	bool IsCTEReference(const BaseTableRef &ref);
+	optional_ptr<const CommonTableExpressionInfo> FindCTE(const BaseTableRef &ref);
 
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
@@ -249,6 +250,15 @@ private:
 	unordered_map<const ParsedExpression *, LogicalType> type_cache;
 	//! Cache of the result types and names of the queries, CTEs and VALUES lists of the written query
 	unordered_map<const void *, pair<vector<LogicalType>, vector<string>>> query_type_cache;
+	//! The column references of the widest result column of the query that was written last, once SQLite has put
+	//! the CTEs and subqueries that it reads into it
+	idx_t flattened_width = 1;
+	//! The widest flattened width among the items of the FROM clause that is being written
+	idx_t from_width = 1;
+	//! The flattened widths of the subqueries of the select entry that is being written
+	idx_t entry_width = 0;
+	//! The flattened widths of the CTEs of the written query
+	unordered_map<const CommonTableExpressionInfo *, idx_t> cte_widths;
 	//! Rewritten copies of query nodes - kept alive while writing, the type cache refers to their expressions
 	vector<unique_ptr<QueryNode>> owned_nodes;
 	vector<unique_ptr<TableRef>> owned_refs;
