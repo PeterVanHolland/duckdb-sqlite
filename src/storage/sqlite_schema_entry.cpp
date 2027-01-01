@@ -4,6 +4,7 @@
 #include "duckdb/catalog/dependency_list.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/parser/parsed_data/create_index_info.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
@@ -223,6 +224,13 @@ optional_ptr<CatalogEntry> SQLiteSchemaEntry::CreateView(CatalogTransaction tran
 		throw BinderException("Cannot create view in SQLite that originated from "
 		                      "an empty SQL statement");
 	}
+	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
+		// SQLite does nothing for a table or view of the name
+		auto existing = GetEntry(transaction, CatalogType::VIEW_ENTRY, info.GetViewName());
+		if (existing && existing->type != CatalogType::INDEX_ENTRY) {
+			return existing;
+		}
+	}
 	if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 		// CREATE OR REPLACE - drop any existing entries first (if any)
 		TryDropEntry(transaction.GetContext(), CatalogType::VIEW_ENTRY, info.GetViewName().GetIdentifierName());
@@ -230,7 +238,12 @@ optional_ptr<CatalogEntry> SQLiteSchemaEntry::CreateView(CatalogTransaction tran
 	auto &sqlite_transaction = GetSQLiteTransaction(transaction);
 	sqlite_transaction.GetDB(transaction.GetContext()).Execute(GetCreateViewSQL(info));
 	sqlite_transaction.ClearTableEntry(info.GetViewName().GetIdentifierName());
-	return GetEntry(transaction, CatalogType::VIEW_ENTRY, info.GetViewName());
+	auto entry = GetEntry(transaction, CatalogType::VIEW_ENTRY, info.GetViewName());
+	if (entry) {
+		// a view that neither DuckDB nor SQLite can read is not created
+		entry->Cast<ViewCatalogEntry>().BindView(transaction.GetContext());
+	}
+	return entry;
 }
 
 optional_ptr<CatalogEntry> SQLiteSchemaEntry::CreateSequence(CatalogTransaction transaction, CreateSequenceInfo &info) {

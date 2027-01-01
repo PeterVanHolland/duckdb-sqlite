@@ -1,0 +1,176 @@
+# name: test/sql/storage/attach_view_unreadable.test
+# description: A view that neither DuckDB nor SQLite can read is listed and can be dropped, only a read of it fails
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_view_unreadable.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.a (i INTEGER)
+
+statement ok
+INSERT INTO s.a VALUES (1), (2)
+
+statement ok
+CREATE VIEW s.good AS SELECT i FROM s.a
+
+# another program dropped the table of a view and has a function that this session does not have
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE TABLE old (i INTEGER)')
+
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW stale AS SELECT i FROM old')
+
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW app AS SELECT app_function(i) AS x FROM a')
+
+statement ok
+SELECT * FROM sqlite_query('s', 'DROP TABLE old')
+
+# a CTE that nothing reads names the view, DuckDB does not bind such a CTE
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE VIEW uses AS WITH unused AS (SELECT * FROM stale) SELECT i FROM a')
+
+query II
+SELECT view_name, column_count FROM duckdb_views() WHERE database_name = 's' ORDER BY view_name
+----
+app	NULL
+good	1
+stale	NULL
+uses	1
+
+query I
+SELECT table_name FROM information_schema.tables WHERE table_catalog = 's' ORDER BY table_name
+----
+a
+app
+good
+stale
+uses
+
+statement ok
+USE s
+
+query I
+SHOW TABLES
+----
+a
+app
+good
+stale
+uses
+
+statement ok
+USE memory
+
+query II
+SELECT i, (SELECT count(*) FROM s.uses) FROM s.good ORDER BY i
+----
+1	2
+2	2
+
+statement error
+SELECT * FROM s.stale
+----
+no such table: main.old
+
+statement error
+SELECT * FROM s.app
+----
+no such function: app_function
+
+# CREATE VIEW IF NOT EXISTS keeps a table or a view of the name, SQLite refuses the name of an index
+statement ok
+CREATE VIEW IF NOT EXISTS s.a AS SELECT 3 AS i
+
+query I
+SELECT i FROM s.a ORDER BY i
+----
+1
+2
+
+statement ok
+CREATE VIEW IF NOT EXISTS s.stale AS SELECT 3 AS i
+
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE INDEX a_i ON a (i)')
+
+statement error
+CREATE VIEW IF NOT EXISTS s.a_i AS SELECT 3 AS i
+----
+there is already an index named a_i
+
+# a view of DuckDB over such a view is not created
+statement error
+CREATE VIEW s.over AS SELECT * FROM s.stale
+----
+no such table: main.old
+
+# the view is read once the other program has its table again
+statement ok
+SELECT * FROM sqlite_query('s', 'CREATE TABLE old (i INTEGER)')
+
+statement ok
+SELECT * FROM sqlite_query('s', 'INSERT INTO old VALUES (7)')
+
+query I
+SELECT i FROM s.stale
+----
+7
+
+statement ok
+SELECT * FROM sqlite_query('s', 'DROP TABLE old')
+
+# and once the transaction that listed it creates the table
+statement ok
+BEGIN
+
+query I
+SELECT column_count FROM duckdb_views() WHERE database_name = 's' AND view_name IN ('app', 'stale')
+----
+NULL
+NULL
+
+statement ok
+CREATE TABLE s.old (i INTEGER)
+
+statement ok
+INSERT INTO s.old VALUES (8)
+
+query IT
+SELECT i, typeof(i) FROM s.stale
+----
+8	BIGINT
+
+# or has a macro with the name of the function
+statement ok
+CREATE TEMP MACRO app_function(i) AS i + 10
+
+query I
+SELECT x FROM s.app ORDER BY x
+----
+11
+12
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP VIEW s.app
+
+statement ok
+CREATE OR REPLACE VIEW s.stale AS SELECT 1 AS i
+
+query I
+SELECT i FROM s.stale
+----
+1
+
+query I
+SELECT view_name FROM duckdb_views() WHERE database_name = 's' ORDER BY view_name
+----
+good
+stale
+uses
