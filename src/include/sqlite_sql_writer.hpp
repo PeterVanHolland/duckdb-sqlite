@@ -49,6 +49,9 @@ struct AlterInfo;
 
 //! Converts a LIKE pattern into a GLOB pattern, false if the pattern cannot be converted
 bool SQLiteLikeToGlob(const string &pattern, bool has_escape, char escape, string &result);
+//! Writes a double as a literal, exact tells whether SQLite reads the same number from it
+string SQLiteWriteDouble(double value, bool &exact);
+string SQLiteComparisonOperator(ExpressionType type);
 
 //! Thrown by the writer when a construct turns out not to be translatable once its types are known - the query is
 //! then executed locally instead

@@ -1,0 +1,555 @@
+# name: test/sql/storage/attach_check_meaning.test
+# description: A CHECK constraint of a SQLite table accepts the rows that DuckDB accepts, else the table is refused
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+CREATE MACRO likely(p) AS p > 0.5
+
+foreach remote_pushdown false true
+
+statement ok
+SET sqlite_enable_remote_pushdown = {remote_pushdown}
+
+statement ok
+ATTACH '{TEST_DIR}/attach_check_meaning_{remote_pushdown}.db' AS s (TYPE SQLITE)
+
+statement ok
+ATTACH ':memory:' AS d
+
+# the same tables and rows in SQLite and in DuckDB
+foreach db s d
+
+# a division has a fraction, also when a string is compared with its result
+statement ok
+CREATE TABLE {db}.c_div (k BIGINT, x DOUBLE, CHECK (k / 2 = 1), CHECK (k / 2 < '2'), CHECK (x / 4 <> 0.5))
+
+statement ok
+INSERT INTO {db}.c_div VALUES (2, 1.0), (NULL, NULL)
+
+statement error
+INSERT INTO {db}.c_div VALUES (3, 1.0)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_div VALUES (2, 2.0)
+----
+CHECK constraint failed
+
+# an overflow of an integer refuses the row, also beside a true condition
+statement ok
+CREATE TABLE {db}.c_overflow (k BIGINT, j BIGINT, CHECK (k + 1 > 0), CHECK (j < 100 OR j * 4 - k > 5), CHECK (-j < 100))
+
+statement ok
+INSERT INTO {db}.c_overflow VALUES (9223372036854775806, 5), (7, 2305843009213693951), (NULL, NULL)
+
+statement error
+INSERT INTO {db}.c_overflow VALUES (9223372036854775807, 5)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_overflow VALUES (-1, 5)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_overflow VALUES (7, 2305843009213693952)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_overflow VALUES (1, -9223372036854775807 - 1)
+----
+CHECK constraint failed
+
+# the negation of the smallest integer raises an error beside a true condition
+statement ok
+CREATE TABLE {db}.c_negate (j BIGINT, x DOUBLE, CHECK (-j < 100 OR j < 0), CHECK (-x <= 2.5))
+
+statement ok
+INSERT INTO {db}.c_negate VALUES (5, 1.5), (-200, -2.5), (NULL, NULL)
+
+statement error
+INSERT INTO {db}.c_negate VALUES (-9223372036854775807 - 1, 1.5)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_negate VALUES (5, -2.75)
+----
+CHECK constraint failed
+
+# an infinite constant, a negative one and one with an exponent
+statement ok
+CREATE TABLE {db}.c_constant (x DOUBLE, CHECK (x < 'Infinity'::DOUBLE), CHECK (x > -2.5), CHECK (x <> 1e-5))
+
+statement ok
+INSERT INTO {db}.c_constant VALUES (1.5), (-2.25), (1e300), (NULL)
+
+statement error
+INSERT INTO {db}.c_constant VALUES ('Infinity'::DOUBLE)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_constant VALUES (-2.5)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_constant VALUES (1e-5)
+----
+CHECK constraint failed
+
+# a conversion to a smaller integer type and an integer constant of 32 bits keep their ranges
+statement ok
+CREATE TABLE {db}.c_range (k BIGINT, CHECK (CAST(k AS TINYINT) < 100), CHECK (abs(CAST(k AS INTEGER)) + 2147483600 > 0))
+
+statement ok
+INSERT INTO {db}.c_range VALUES (47), (-47), (NULL)
+
+statement error
+INSERT INTO {db}.c_range VALUES (128)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_range VALUES (100)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_range VALUES (48)
+----
+CHECK constraint failed
+
+# the absolute value of the smallest integer raises an error beside a true condition
+statement ok
+CREATE TABLE {db}.c_abs (k BIGINT, x DOUBLE, j BIGINT, CHECK (k < 0 OR abs(k) > 1), CHECK (abs(x) < 2.5),
+	CHECK (j < 0 OR abs(CAST(j AS INTEGER)) > 5))
+
+statement ok
+INSERT INTO {db}.c_abs VALUES (-2, -2.25, -9), (2, 0, 9), (NULL, NULL, NULL)
+
+statement error
+INSERT INTO {db}.c_abs VALUES (-9223372036854775807 - 1, 0, 9)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_abs VALUES (2, 0, -2147483648)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_abs VALUES (1, 0, 9)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_abs VALUES (2, -2.5, 9)
+----
+CHECK constraint failed
+
+# a NaN arises from a product with zero and from a sum with an infinite constant
+statement ok
+CREATE TABLE {db}.c_nan (x DOUBLE, y DOUBLE, CHECK (x * 0 < 1), CHECK (y + 'Infinity'::DOUBLE < 0 OR y > -1e15))
+
+statement ok
+INSERT INTO {db}.c_nan VALUES (2.5, 2.5), (NULL, NULL)
+
+statement error
+INSERT INTO {db}.c_nan VALUES ('Infinity'::DOUBLE, 2.5)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_nan VALUES (2.5, '-Infinity'::DOUBLE)
+----
+CHECK constraint failed
+
+# the remainder and the integer division by a constant
+statement ok
+CREATE TABLE {db}.c_modulo (k BIGINT, CHECK (k % 3 = 1 OR k % -3 = -2), CHECK ((k + 1) // 2 <> 2))
+
+statement ok
+INSERT INTO {db}.c_modulo VALUES (7), (-2), (-5), (NULL)
+
+statement error
+INSERT INTO {db}.c_modulo VALUES (3)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_modulo VALUES (-1)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_modulo VALUES (4)
+----
+CHECK constraint failed
+
+# an integer is compared with a floating point number as a floating point number
+statement ok
+CREATE TABLE {db}.c_mixed (k BIGINT, x DOUBLE, CHECK (k = x), CHECK (k < 1e15 OR x > 0), CHECK (x + k >= k))
+
+statement ok
+INSERT INTO {db}.c_mixed VALUES (9007199254740993, 9007199254740992.0), (5, 5.0), (NULL, 1.5), (2, NULL)
+
+statement error
+INSERT INTO {db}.c_mixed VALUES (5, 5.5)
+----
+CHECK constraint failed
+
+# an integer is compared with the integer beside a decimal constant, the bits of integers are those of 64 bits
+statement ok
+CREATE TABLE {db}.c_decimal (k BIGINT, CHECK (k > 1.5), CHECK (k <= 10.25), CHECK (0.5 < k), CHECK (k <> 7.0),
+	CHECK (k >= 0.25), CHECK (k < 20.5), CHECK (k > nullif(2.5, 2.5)), CHECK (k < 1e18),
+	CHECK ((k & 12) | 1 <> 5 AND ~k <> -9))
+
+statement ok
+INSERT INTO {db}.c_decimal VALUES (2), (10), (NULL)
+
+statement error
+INSERT INTO {db}.c_decimal VALUES (1)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_decimal VALUES (11)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_decimal VALUES (7)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_decimal VALUES (4)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_decimal VALUES (8)
+----
+CHECK constraint failed
+
+# strings are compared by their bytes and joined with their NUL characters
+statement ok
+CREATE TABLE {db}.c_text (s VARCHAR, t VARCHAR, CHECK (s < 'b'), CHECK (s || t <> 'abc'), CHECK (s <= t OR t IS NULL))
+
+statement ok
+INSERT INTO {db}.c_text VALUES ('B', 'a'), ('a', 'b'), ('ab', 'ab' || chr(0)), (NULL, 'x'), ('a', NULL)
+
+statement error
+INSERT INTO {db}.c_text VALUES ('b', 'c')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_text VALUES ('ab', 'c')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_text VALUES ('ab' || chr(0), 'ab')
+----
+CHECK constraint failed
+
+# the length counts code points
+statement ok
+CREATE TABLE {db}.c_length (s VARCHAR CHECK (length(s) < '3'))
+
+statement ok
+INSERT INTO {db}.c_length VALUES ('ab'), (chr(233) || chr(233)), ('e' || chr(769)), (''), (NULL)
+
+statement error
+INSERT INTO {db}.c_length VALUES ('abc')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_length VALUES ('e' || chr(769) || 'f')
+----
+CHECK constraint failed
+
+# conditions, lists and ranges
+statement ok
+CREATE TABLE {db}.c_logic (k BIGINT, s VARCHAR, CHECK (NOT (k IN (1, 2, 3)) OR s IS NOT NULL),
+	CHECK (k BETWEEN -5 AND 50), CHECK (s NOT IN ('x', 'y')), CHECK (k IS DISTINCT FROM 7),
+	CHECK ((k > 10) = (s > 'm')), CHECK (CASE WHEN k > 20 THEN s = 'z' WHEN k < 0 THEN s IS NULL ELSE true END),
+	CHECK (coalesce(k, 0) <> 30))
+
+statement ok
+INSERT INTO {db}.c_logic VALUES (1, 'a'), (4, NULL), (25, 'z'), (-3, NULL), (NULL, NULL), (NULL, 'a')
+
+statement error
+INSERT INTO {db}.c_logic VALUES (2, NULL)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_logic VALUES (51, 'z')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_logic VALUES (4, 'x')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_logic VALUES (7, 'a')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_logic VALUES (11, 'a')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_logic VALUES (25, 'n')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_logic VALUES (30, 'z')
+----
+CHECK constraint failed
+
+# a macro of the session is written with its body, a value other than a condition is compared with zero
+statement ok
+CREATE TABLE {db}.c_macro (p DOUBLE, k BIGINT, CHECK (likely(p)), CHECK (k), CHECK (p))
+
+statement ok
+INSERT INTO {db}.c_macro VALUES (0.75, 5), (NULL, NULL)
+
+statement error
+INSERT INTO {db}.c_macro VALUES (0.1, 5)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO {db}.c_macro VALUES (0.75, 0)
+----
+CHECK constraint failed
+
+endloop
+
+# the constraints as SQLite has them, with the conditions for the errors of DuckDB beside them
+statement ok
+CREATE TABLE s.c_form (k BIGINT, j BIGINT, CHECK (k + 1 > 0 AND k + 1 < 100), CHECK (CAST(k AS TINYINT) < 9),
+	CHECK (-j * k <> 4), CHECK (k IS DISTINCT FROM 7 OR j IS NOT DISTINCT FROM 8), CHECK (coalesce(k > j, true)))
+
+query I
+SELECT unnest(string_split(sql, ', CHECK')) FROM sqlite_query('s', 'SELECT sql FROM sqlite_master
+	WHERE name IN (''c_constant'', ''c_decimal'', ''c_div'', ''c_form'', ''c_macro'') ORDER BY name')
+----
+CREATE TABLE c_constant(x DOUBLE
+((x < 9e999))
+((x > -2.5))
+((x <> 1e-05)))
+CREATE TABLE c_decimal(k BIGINT
+((k > 1))
+((k <= 10))
+((k > 0))
+((k <> 7))
+((k >= 1))
+((k < 21))
+((k > NULL))
+((CAST(k AS REAL) < CAST(1000000000000000000 AS REAL)))
+(((((k & 12) | 1) <> 5) AND ((~k) <> -9))))
+CREATE TABLE c_div(k BIGINT, x DOUBLE
+(((CAST(k AS REAL) / 2.0) = 1.0))
+(((CAST(k AS REAL) / 2.0) < 2.0))
+(((x / 4.0) <> 0.5)))
+CREATE TABLE c_form(k BIGINT, j BIGINT
+((((k + 1) > 0) AND ((k + 1) < 100) AND (typeof((k + 1)) <> 'real')))
+(((k < 9) AND (k BETWEEN -128 AND 127)))
+(((((-j) * k) <> 4) AND (typeof((-j)) <> 'real') AND (typeof(((-j) * k)) <> 'real')))
+(((k IS NOT 7) OR (j IS 8)))
+(coalesce((k > j), 1)))
+CREATE TABLE c_macro(p DOUBLE, k BIGINT
+((p > 0.5))
+((k <> 0))
+((p <> 0)))
+
+# SQLite has the columns as BIGINT, DOUBLE, VARCHAR and BLOB, a constraint has the meaning of these types
+statement ok
+CREATE TABLE s.c_stored (k INTEGER, b BOOLEAN, f FLOAT, e VARCHAR COLLATE NOCASE,
+	CHECK (k + 1 > 0), CHECK (b), CHECK (f < 0.25), CHECK (e < 'b'))
+
+statement ok
+INSERT INTO s.c_stored VALUES (2147483647, true, 0.2, 'B')
+
+statement error
+INSERT INTO s.c_stored VALUES (1, true, 0.2, 'b')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO s.c_stored VALUES (1, false, 0.2, 'B')
+----
+CHECK constraint failed
+
+# SQLite refuses a string with a NUL character under length and a NaN that arises inside a constraint
+statement ok
+CREATE TABLE s.c_refused (s VARCHAR, x DOUBLE, CHECK (length(s) < 9), CHECK (x - x > 1 OR x < 5))
+
+statement ok
+INSERT INTO s.c_refused VALUES ('ab', 2.5)
+
+statement error
+INSERT INTO s.c_refused VALUES ('ab' || chr(0), 2.5)
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO s.c_refused VALUES ('ab', 'inf'::DOUBLE)
+----
+CHECK constraint failed
+
+# what SQLite computes by other rules is refused with the constraint and the reason
+statement error
+CREATE TABLE s.r_cast (x DOUBLE CHECK (CAST(x AS INTEGER) = 2))
+----
+CHECK((CAST(x AS INTEGER) = 2)) - SQLite converts DOUBLE to INTEGER by other rules
+
+statement error
+CREATE TABLE s.r_text (t VARCHAR CHECK (CAST(t AS INTEGER) >= 0))
+----
+CHECK((CAST(t AS INTEGER) >= 0)) - SQLite converts VARCHAR to INTEGER by other rules
+
+statement error
+CREATE TABLE s.r_lower (t VARCHAR CHECK (lower(t) = t))
+----
+SQLite tables do not support the constraint CHECK((lower(t) = t)) - SQLite computes lower by other rules or not at all
+
+statement error
+CREATE TABLE s.r_modulo (k BIGINT CHECK (10 % k <> 1))
+----
+SQLite tables do not support the constraint CHECK(((10 % k) != 1)) - the divisor is not a constant
+
+statement error
+CREATE TABLE s.r_divisor (k BIGINT, x DOUBLE, CHECK (x / k > 1))
+----
+- the divisor is not a constant
+
+statement error
+CREATE TABLE s.r_product (k BIGINT CHECK (CAST(k * 2.5 AS BIGINT) > 5))
+----
+- SQLite computes * of DECIMAL(21,0) values by other rules
+
+statement error
+CREATE TABLE s.r_zero (x DOUBLE CHECK (x / 0 > 1))
+----
+- the divisor is 0
+
+statement error
+CREATE TABLE s.r_decimal (k BIGINT CHECK (k * 2.5 < 10))
+----
+- SQLite compares DECIMAL(21,1) and DECIMAL(21,1) values by other rules
+
+statement error
+CREATE TABLE s.r_equal (k BIGINT CHECK (k = 1.5))
+----
+- SQLite compares DECIMAL(20,1) and DECIMAL(20,1) values by other rules
+
+statement error
+CREATE TABLE s.r_float (x DOUBLE CHECK (x % 2 = 1))
+----
+- SQLite computes % of DOUBLE values by other rules
+
+statement error
+CREATE TABLE s.r_date (k BIGINT, t DATE, CHECK (k > 0 AND t >= DATE '2020-01-10' AND t < DATE '2021-01-01'))
+----
+- the table stores t as VARCHAR: Cannot compare values of type VARCHAR and type DATE
+
+statement error
+CREATE TABLE s.r_price (p DECIMAL(10,2) CHECK (p > 0))
+----
+- the table stores p as VARCHAR: Cannot compare values of type VARCHAR
+
+statement error
+CREATE TABLE s.r_constant (x DOUBLE CHECK (x < 0.1234567890123456789))
+----
+- SQLite does not read the number 0.12345678901234568 as it is
+
+statement error
+CREATE TABLE s.r_nan (x DOUBLE CHECK (x < 'NaN'::DOUBLE))
+----
+- SQLite has no NaN
+
+statement error
+CREATE TABLE s.r_bound (k BIGINT CHECK (k >= 9223372036854775807.3))
+----
+- SQLite compares DECIMAL(20,1) and DECIMAL(20,1) values by other rules
+
+statement error
+CREATE TABLE s.r_infinite (x DOUBLE CHECK (x / 'Infinity'::DOUBLE < 1))
+----
+- the divisor is 0 or not finite
+
+statement error
+CREATE TABLE s.r_now (x DOUBLE CHECK (x < epoch(now())))
+----
+- a value that changes with the statement, like the current time
+
+statement error
+CREATE TABLE s.r_narrow (k BIGINT CHECK (CAST(k AS DECIMAL(5,1)) > 1.5))
+----
+- SQLite compares DECIMAL(5,1) and DECIMAL(5,1) values by other rules
+
+statement error
+CREATE TABLE s.r_try (k BIGINT CHECK (TRY_CAST(k AS INTEGER) > 0))
+----
+- SQLite has no TRY_CAST
+
+statement error
+CREATE TABLE s.r_operand (k BIGINT CHECK (CASE random() WHEN 1 THEN true WHEN 2 THEN false ELSE k > 0 END))
+----
+- a CASE with an operand
+
+statement error
+CREATE TABLE s.r_always (k BIGINT CHECK (k > 2147483647 + 1))
+----
+raises an error for every row
+
+statement error
+CREATE TABLE s.r_case (k BIGINT CHECK (CASE WHEN k > 0 THEN k + 1 > 5 ELSE true END))
+----
+- an operation that can raise an error inside CASE or COALESCE
+
+statement error
+CREATE TABLE s.r_coalesce (k BIGINT, j BIGINT, CHECK (coalesce(k, j * 2) > 5))
+----
+- an operation that can raise an error inside CASE or COALESCE
+
+statement error
+CREATE TABLE s.r_random (k BIGINT CHECK (k > random()))
+----
+- SQLite computes random by other rules or not at all
+
+statement error
+CREATE TABLE s.r_nul (s VARCHAR CHECK (s <> 'a' || chr(0)))
+----
+- a string constant with a NUL character
+
+query I
+SELECT count(*) FROM sqlite_query('s', 'SELECT name FROM sqlite_master WHERE name LIKE ''r%''')
+----
+0
+
+statement ok
+DETACH d
+
+statement ok
+DETACH s
+
+endloop

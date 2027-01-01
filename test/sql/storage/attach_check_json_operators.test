@@ -1,5 +1,5 @@
 # name: test/sql/storage/attach_check_json_operators.test
-# description: CHECK constraints with the JSON operators, which SQLite has as well
+# description: CHECK constraints with the JSON operators are refused, SQLite reads a number where DuckDB reads a string
 # group: [storage]
 
 require sqlite_scanner
@@ -9,23 +9,12 @@ require json
 statement ok
 ATTACH '{TEST_DIR}/attach_check_json_operators.db' AS s (TYPE SQLITE)
 
-statement ok
-CREATE TABLE s.j (k INTEGER, s VARCHAR, CHECK ((s ->> 'a') = 'b'), CHECK ((s -> 'c') IS NULL))
-
-query I
-SELECT sql FROM sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name = ''j''')
+statement error
+CREATE TABLE s.j (k INTEGER, s VARCHAR, CHECK ((s ->> 'a') = '1'))
 ----
-CREATE TABLE j(k BIGINT, s VARCHAR, CHECK(((s ->> 'a') = 'b')), CHECK(((s -> 'c') IS NULL)))
-
-statement ok
-INSERT INTO s.j VALUES (1, '{"a": "b"}')
+CHECK(((s ->> 'a') = '1')) - SQLite computes ->> by other rules or not at all
 
 statement error
-INSERT INTO s.j VALUES (2, '{"a": "x"}')
+CREATE TABLE s.j (k INTEGER, s VARCHAR, CHECK ((s -> 'c') IS NULL))
 ----
-CHECK constraint failed
-
-statement error
-INSERT INTO s.j VALUES (3, '{"a": "b", "c": 1}')
-----
-CHECK constraint failed
+CHECK(((s -> 'c') IS NULL)) - SQLite computes json_extract by other rules or not at all

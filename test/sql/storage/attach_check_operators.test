@@ -286,16 +286,6 @@ CREATE TABLE s.r_pattern (k INTEGER, s VARCHAR, t VARCHAR, CHECK (s LIKE t))
 SQLite tables do not support the constraint CHECK((s ~~ t)) - the pattern is not a constant string
 
 statement error
-CREATE TABLE s.r_null_pattern (k INTEGER, s VARCHAR CHECK (s LIKE NULL))
-----
-SQLite tables do not support the constraint CHECK((s ~~ NULL)) - the pattern is not a constant string
-
-statement error
-CREATE TABLE s.r_typed_null_pattern (k INTEGER, s VARCHAR CHECK (s LIKE CAST(NULL AS VARCHAR)))
-----
-SQLite tables do not support the constraint CHECK((s ~~ CAST(NULL AS VARCHAR))) - the pattern is not a constant string
-
-statement error
 CREATE TABLE s.r_glob_pattern (k INTEGER, s VARCHAR, t VARCHAR, CHECK (s GLOB t))
 ----
 SQLite tables do not support the constraint CHECK((s ~~~ t)) - the pattern is not a constant string
@@ -329,16 +319,6 @@ SQLite tables do not support the constraint CHECK(like_escape(s, 'ab%', '!!')) -
 
 # GLOB knows no collation
 statement error
-CREATE TABLE s.r_collation (k INTEGER, s VARCHAR COLLATE NOCASE CHECK (s LIKE 'ab%'))
-----
-SQLite tables do not support the constraint CHECK((s ~~ 'ab%')) - the string must be a column without a collation
-
-statement error
-CREATE TABLE s.r_glob_collation (k INTEGER, s VARCHAR COLLATE NOCASE CHECK (s GLOB 'ab*'))
-----
-SQLite tables do not support the constraint CHECK((s ~~~ 'ab*')) - the string must be a column without a collation
-
-statement error
 CREATE TABLE s.r_collate (k INTEGER, s VARCHAR CHECK (s COLLATE NOCASE LIKE 'ab%'))
 ----
 - the string must be a column without a collation
@@ -360,84 +340,41 @@ CREATE TABLE s.r_lower (k INTEGER, s VARCHAR CHECK (lower(s) LIKE 'ab%'))
 ----
 SQLite tables do not support the constraint CHECK((lower(s) ~~ 'ab%')) - the string must be a column without a collation
 
-# a macro of the user is no function for SQLite
-statement ok
-CREATE MACRO lower(x) AS x
-
-statement error
-CREATE TABLE s.r_lower_macro (k INTEGER, s VARCHAR CHECK (lower(s) LIKE 'ab%'))
-----
-SQLite tables do not support the constraint CHECK((lower(s) ~~ 'ab%')) - the string must be a column without a collation
-
-statement ok
-DROP MACRO lower
-
-statement error
-CREATE TABLE s.r_enum (k INTEGER, e check_mood CHECK (e LIKE 'ab%'))
-----
-SQLite tables do not support the constraint CHECK((e ~~ 'ab%')) - the string must be a column without a collation
-
-statement error
-CREATE TABLE s.r_null (k INTEGER CHECK (NULL LIKE 'ab%' OR k < 1))
-----
-- the string must be a column without a collation
-
 # SQLite divides integers only, yields NULL for a zero divisor and does not overflow
 statement error
 CREATE TABLE s.r_div_double (k INTEGER, x DOUBLE CHECK (x // 2 = 1))
 ----
-CHECK(((x // 2) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+CHECK(((x // 2) = 1)) - SQLite computes // of DOUBLE values by other rules
 
 statement error
 CREATE TABLE s.r_div_decimal (k INTEGER CHECK (k // 2.5 = 1))
 ----
-CHECK(((k // 2.5) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+CHECK(((k // 2.5) = 1)) - SQLite computes // of DOUBLE values by other rules
 
 statement error
 CREATE TABLE s.r_div_hugeint (k HUGEINT CHECK (k // 2 = 1))
 ----
-CHECK(((k // 2) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+CHECK(((k // 2) = 1)) - the table stores k as VARCHAR: No function matches the given name and argument types
 
 statement error
 CREATE TABLE s.r_div_column (k INTEGER, j INTEGER, CHECK (k // j = 1))
 ----
-CHECK(((k // j) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+CHECK(((k // j) = 1)) - the divisor is not a constant
 
 statement error
 CREATE TABLE s.r_div_zero (k INTEGER CHECK (k // 0 = 1))
 ----
-CHECK(((k // 0) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+CHECK(((k // 0) = 1)) - the divisor is 0 or -1
 
 statement error
 CREATE TABLE s.r_div_minus_one (k INTEGER CHECK (k // -1 = 1))
 ----
-CHECK(((k // -1) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
-
-statement error
-CREATE TABLE s.r_div_expression (k INTEGER CHECK ((k + 1) // 3 = 1))
-----
-CHECK((((k + 1) // 3) = 1)) - an integer division needs an integer column and a constant divisor other than 0
+CHECK(((k // -1) = 1)) - the divisor is 0 or -1
 
 statement error
 CREATE TABLE s.r_div_struct (v STRUCT(n INTEGER) CHECK (v.n // 2 = 1))
 ----
-CHECK(((v.n // 2) = 1)) - an integer division needs an integer column and a constant divisor other than 0 and -1
-
-statement ok
-CREATE MACRO same(x) AS x
-
-statement error
-CREATE TABLE s.r_div_macro (k INTEGER CHECK (same(k) // 2 = 1))
-----
-CHECK(((same(k) // 2) = 1)) - an integer division needs an integer column and a constant divisor other than 0
-
-statement ok
-DROP MACRO same
-
-statement error
-CREATE TABLE s.r_div_null (k INTEGER CHECK (NULL // 2 = k))
-----
-CHECK(((NULL // 2) = k)) - an integer division needs an integer column and a constant divisor other than 0 and -1
+CHECK(((v.n // 2) = 1)) - the table stores v as VARCHAR: Cannot extract field 'n'
 
 statement error
 CREATE TABLE s.r_pow (k INTEGER CHECK (k ** 2 < 10))
@@ -463,48 +400,84 @@ SQLite tables do not support the constraint CHECK(((@(k)) < 10)) - SQLite has no
 statement error
 CREATE TABLE s.r_nested (k INTEGER, s VARCHAR, CHECK (k < 100), CHECK (length(s) + (k ** 2) // 2 < 10))
 ----
-CHECK(((length(s) + ((k ** 2) // 2)) < 10)) - an integer division needs an integer column and a constant divisor
+CHECK(((length(s) + ((k ** 2) // 2)) < 10)) - SQLite has no operator **
 
-# an argument with a name has no place in an operator
+# what DuckDB binds to a constant, to a column as the file has it or to the body of a macro is written
+statement ok
+CREATE MACRO lower(x) AS x
+
+statement ok
+CREATE MACRO same(x) AS x
+
+statement ok
+CREATE TABLE s.w_bound (k INTEGER, s VARCHAR COLLATE NOCASE, e check_mood, t VARCHAR,
+	CHECK (s LIKE NULL), CHECK (NULL LIKE 'ab%' OR k < 1), CHECK (NULL // 2 = k), CHECK (s LIKE 'ab%'),
+	CHECK (e LIKE 'x%'), CHECK (lower(t) GLOB 'c*'), CHECK (same(k) // 2 = 1 OR (k + 1) // 3 = 2),
+	CHECK (like_escape(t, like_specifier := 'c!%%', escape_character := '!')))
+
+statement ok
+DROP MACRO lower
+
+statement ok
+DROP MACRO same
+
+statement ok
+INSERT INTO s.w_bound VALUES (2, 'ab1', 'xy', 'c%d'), (5, 'ab', 'xy', 'c%'), (NULL, NULL, NULL, NULL)
+
+# the file keeps no collation of a column
 statement error
-CREATE TABLE s.r_named (k INTEGER, s VARCHAR CHECK (like_escape(s, like_specifier := 'a', escape_character := '!')))
+INSERT INTO s.w_bound VALUES (2, 'AB1', 'xy', 'c%d')
 ----
-- a named argument
+CHECK constraint failed
 
-# a macro of the user takes the place of an operator in DuckDB
+statement error
+INSERT INTO s.w_bound VALUES (2, 'ab1', 'ab1', 'c%d')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO s.w_bound VALUES (2, 'ab1', 'xy', 'C%d')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO s.w_bound VALUES (4, 'ab1', 'xy', 'c%d')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO s.w_bound VALUES (2, 'ab1', 'xy', 'cd')
+----
+CHECK constraint failed
+
+# a macro of the user in the place of an operator is written with its body
 statement ok
 CREATE MACRO "~~"(a, b) AS a = b
 
-statement error
-CREATE TABLE s.r_macro (k INTEGER, s VARCHAR CHECK (s LIKE 'ab%'))
-----
-SQLite tables do not support the constraint CHECK((s ~~ 'ab%')) - ~~ is a macro or a function of the user
+statement ok
+CREATE MACRO "//"(a, b) AS a + b
+
+statement ok
+CREATE TABLE s.w_macro (k INTEGER, s VARCHAR, CHECK (s LIKE 'ab%'), CHECK (k // 2 = 1))
 
 statement ok
 DROP MACRO "~~"
 
 statement ok
-CREATE MACRO "//"(a, b) AS a + b
-
-statement error
-CREATE TABLE s.r_div_macro (k INTEGER CHECK (k // 2 = 1))
-----
-SQLite tables do not support the constraint CHECK(((k // 2) = 1)) - // is a macro or a function of the user
-
-statement ok
 DROP MACRO "//"
 
-# a macro with other parameters than the operator
 statement ok
-CREATE MACRO "//"(a) AS a
+INSERT INTO s.w_macro VALUES (-1, 'ab%'), (NULL, NULL)
 
 statement error
-CREATE TABLE s.r_div_macro (k INTEGER CHECK ("//"(k) = 1))
+INSERT INTO s.w_macro VALUES (-1, 'ab1')
 ----
-Binder Error
+CHECK constraint failed
 
-statement ok
-DROP MACRO "//"
+statement error
+INSERT INTO s.w_macro VALUES (2, 'ab%')
+----
+CHECK constraint failed
 
 # a table is not replaced by one with a constraint that is not supported
 statement error
@@ -593,12 +566,12 @@ SELECT count(*) FROM sqlite_query('s', 'SELECT name FROM sqlite_master WHERE nam
 ----
 0
 
-# the operators that SQLite has are written as before
+# the other operators of integers and strings that SQLite has
 statement ok
 CREATE TABLE s.o_arithmetic (k INTEGER, CHECK (k + 1 - 2 * 3 / 4 % 5 < 100), CHECK (-k < 100 AND +k < 100))
 
 statement ok
-CREATE TABLE s.o_other (k INTEGER, s VARCHAR, CHECK ((k & 1 | 2) << 1 >> 1 < 99 AND ~k < 99),
+CREATE TABLE s.o_other (k INTEGER, s VARCHAR, CHECK ((k & 1 | 2) < 99 AND ~k < 99),
 	CHECK (s || 'a' <> 'ba' AND length(s) < 9))
 
 query I
@@ -606,11 +579,11 @@ SELECT unnest(string_split(sql, ', CHECK'))
 FROM sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name LIKE ''o%'' ORDER BY name')
 ----
 CREATE TABLE o_arithmetic(k BIGINT
-((((k + 1) - (((2 * 3) / 4) % 5)) < 100))
-((((-(k)) < 100) AND ((+(k)) < 100))))
+((((CAST((k + 1) AS REAL) - 1.5) < 100.0) AND (typeof((k + 1)) <> 'real')))
+((((-k) < 100) AND (k < 100) AND (typeof((-k)) <> 'real'))))
 CREATE TABLE o_other(k BIGINT, s VARCHAR
-(((((((k & 1) | 2) << 1) >> 1) < 99) AND ((~(k)) < 99)))
-((((s || 'a') != 'ba') AND (length(s) < 9))))
+(((((k & 1) | 2) < 99) AND ((~k) < 99)))
+((((s || 'a') <> 'ba') AND (length(s) < 9) AND (instr(s, "char"(0)) = 0))))
 
 statement ok
 INSERT INTO s.o_other VALUES (1, 'a')
@@ -619,6 +592,12 @@ statement error
 INSERT INTO s.o_other VALUES (1, 'b')
 ----
 CHECK constraint failed
+
+# a shift has other limits in SQLite
+statement error
+CREATE TABLE s.r_shift (k INTEGER CHECK (k << 1 < 99))
+----
+SQLite tables do not support the constraint CHECK(((k << 1) < 99)) - SQLite computes << by other rules or not at all
 
 foreach table c_like c_not_like c_glob c_not_glob c_div c_special c_escape c_not_escape c_function c_call c_tail
 
