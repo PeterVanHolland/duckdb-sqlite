@@ -277,6 +277,7 @@ Known differences to executing the query in DuckDB:
 * SQLite has no NaN - DuckDB results that are NaN (e.g. `0 / 0`, `sqrt(-1)`) raise an error.
 * Integer overflows in arithmetic produce floating point numbers in SQLite (DuckDB raises an error). `sum` of integers raises an error when the sum does not fit into a 64-bit integer (DuckDB sums them as `HUGEINT`).
 * Floating point results of statistical aggregates (e.g. `stddev`, `avg`) can differ in the last digits.
+* A window `sum` or `avg` of floating point values adds the values of a frame one after another, DuckDB can combine partial sums of the frame. When values cancel each other the results can differ by more than the last digits (e.g. a frame with `1e16`, `-1e16` and `1` sums to `1` in SQLite and can sum to `0` in DuckDB).
 * Dates and timestamps with years before 1 or after 9999 cannot be represented and raise an error.
 * Values whose storage class does not match the type of their column (e.g. the real `1.5` in an `INTEGER` column) are not rejected like the table scan rejects them.
 * SQLite's string functions (e.g. `length`, `substr`) end strings at a NUL character.
