@@ -50,6 +50,7 @@ SELECT database_name, table_name, column_name FROM duckdb_columns
 ----
 s	integers	i
 s	integers	j
+s	v1	a
 
 statement ok
 SELECT * FROM duckdb_constraints()

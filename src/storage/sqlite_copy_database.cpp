@@ -82,17 +82,26 @@ static string GetSkipReason(const std::exception &ex) {
 
 //! Binds a query in a database, sets the reason if it uses an object of another database. DuckDB also looks up names in
 //! the current database: a name that is missing in the database of the query can resolve to an unrelated object.
+//! For a stored view the views that it reads are counted with their own, and a call of sqlite_query is a reason too.
 static void CheckForeignReferences(ClientContext &context, Catalog &catalog, const SelectStatement &query,
-                                   string &reason) {
+                                   string &reason, optional_ptr<idx_t> view_count = nullptr) {
 	auto binder = Binder::CreateBinder(context);
 	binder->SetSearchPath(catalog, Identifier::DefaultSchema());
 	binder->SetCatalogLookupCallback([&](CatalogEntry &entry) {
 		auto &entry_catalog = entry.ParentCatalog();
-		if (&entry_catalog == &catalog || entry_catalog.IsSystemCatalog() || !reason.empty()) {
+		auto &name = entry.name.GetIdentifierName();
+		if (view_count && entry.type == CatalogType::TABLE_FUNCTION_ENTRY && name == "sqlite_query") {
+			reason = "it reads through sqlite_query";
+		}
+		if (entry_catalog.IsSystemCatalog() || !reason.empty()) {
 			return;
 		}
-		reason = StringUtil::Format("it references \"%s\" in another database, \"%s\"", entry.name.GetIdentifierName(),
-		                            entry_catalog.GetName().GetIdentifierName());
+		if (&entry_catalog != &catalog) {
+			reason = StringUtil::Format("it references \"%s\" in another database, \"%s\"", name,
+			                            entry_catalog.GetName().GetIdentifierName());
+		} else if (view_count && entry.type == CatalogType::VIEW_ENTRY) {
+			(*view_count)++;
+		}
 	});
 	auto copy = query.Copy();
 	binder->Bind(*copy);
@@ -1162,6 +1171,39 @@ public:
 		throw NotImplementedException("Cannot deserialize COPY FROM DATABASE with a SQLite database");
 	}
 };
+
+vector<reference<CatalogEntry>> SQLiteCopyDatabase::GetPortableViews(ClientContext &context,
+                                                                     SchemaCatalogEntry &schema) {
+	auto &catalog = schema.ParentCatalog();
+	vector<pair<idx_t, reference<CatalogEntry>>> found;
+	for (auto &name : SQLiteTransaction::Get(context, catalog).GetDB(context).GetEntries("view")) {
+		try {
+			auto view =
+			    schema.GetEntry(schema.GetCatalogTransaction(context), CatalogType::VIEW_ENTRY, Identifier(name));
+			if (!view) {
+				continue;
+			}
+			string reason;
+			idx_t view_count = 0;
+			CheckForeignReferences(context, catalog, view->Cast<ViewCatalogEntry>().GetQuery(), reason, view_count);
+			if (reason.empty()) {
+				found.emplace_back(view_count, *view);
+			}
+		} catch (std::exception &ex) {
+			// a view that cannot be read is only part of the scan of views
+			GetSkipReason(ex);
+		}
+	}
+	// a view reads more views than each view that it reads
+	stable_sort(found.begin(), found.end(),
+	            [](const pair<idx_t, reference<CatalogEntry>> &left,
+	               const pair<idx_t, reference<CatalogEntry>> &right) { return left.first < right.first; });
+	vector<reference<CatalogEntry>> views;
+	for (auto &view : found) {
+		views.push_back(view.second);
+	}
+	return views;
+}
 
 void SQLiteCopyDatabase::Register(DBConfig &config) {
 	PlannerExtension planner_extension;
