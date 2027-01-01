@@ -12,8 +12,11 @@
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "storage/sqlite_check_writer.hpp"
 
@@ -27,6 +30,66 @@ SQLiteTransaction &GetSQLiteTransaction(CatalogTransaction transaction) {
 		throw InternalException("No transaction!?");
 	}
 	return transaction.transaction->Cast<SQLiteTransaction>();
+}
+
+namespace {
+
+//! A column reference that prints its names as SQLite needs them
+class SQLiteColumnRefExpression : public ColumnRefExpression {
+public:
+	explicit SQLiteColumnRefExpression(const ColumnRefExpression &colref) : ColumnRefExpression(colref.ColumnNames()) {
+		CopyBase(colref);
+	}
+
+	string ToString() const override {
+		vector<string> names;
+		for (auto &name : ColumnNames()) {
+			names.push_back(SQLiteUtils::WriteOptionallyQuoted(name.GetIdentifierName()));
+		}
+		return StringUtil::Join(names, ".");
+	}
+
+	unique_ptr<ParsedExpression> Copy() const override {
+		return make_uniq<SQLiteColumnRefExpression>(*this);
+	}
+};
+
+} // namespace
+
+static void QuoteColumnReferencesForSQLite(unique_ptr<ParsedExpression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		expr = make_uniq<SQLiteColumnRefExpression>(expr->Cast<ColumnRefExpression>());
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &subquery = *expr->Cast<SubqueryExpression>().SubqueryMutable();
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(*subquery.node, QuoteColumnReferencesForSQLite);
+	}
+	ParsedExpressionIterator::EnumerateChildren(*expr, QuoteColumnReferencesForSQLite);
+}
+
+//! SQLite names a result column after the text of its expression, an alias keeps the name that DuckDB gave it
+static void KeepColumnNamesForSQLite(QueryNode &query) {
+	// an alias inside a subquery changes the text of the expression around it
+	vector<pair<reference<ParsedExpression>, Identifier>> names;
+	ParsedExpressionIterator::EnumerateQueryNodes(query, [&](QueryNode &node) {
+		if (node.type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		for (auto &expr : node.Cast<SelectNode>().select_list) {
+			if (expr->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				names.emplace_back(*expr, expr->GetName());
+			}
+		}
+	});
+	for (auto &entry : names) {
+		auto &expr = entry.first.get();
+		auto quoted = expr.Copy();
+		QuoteColumnReferencesForSQLite(quoted);
+		if (quoted->ToString() != expr.ToString()) {
+			expr.SetAlias(entry.second);
+		}
+	}
 }
 
 static string SQLiteColumnsToSQL(ClientContext &context, CreateTableInfo &info) {
@@ -70,6 +133,10 @@ static string SQLiteColumnsToSQL(ClientContext &context, CreateTableInfo &info) 
 	for (idx_t i = 0; i < columns.LogicalColumnCount(); i++) {
 		auto &col = columns.GetColumnMutable(LogicalIndex(i));
 		col.SetType(SQLiteUtils::ToSQLiteType(col.GetType()));
+		if (col.Generated()) {
+			// the expression of a generated column is under a cast to its type
+			QuoteColumnReferencesForSQLite(col.GeneratedExpressionMutable().Cast<CastExpression>().ChildMutable());
+		}
 	}
 	vector<string> definitions;
 	for (auto &column : columns.Logical()) {
@@ -182,6 +249,7 @@ string GetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 		if (i > 0) {
 			sql += ", ";
 		}
+		QuoteColumnReferencesForSQLite(info.parsed_expressions[i]);
 		UnqualifyColumnReferences(*info.parsed_expressions[i]);
 		if (info.parsed_expressions[i]->GetExpressionType() == ExpressionType::COLUMN_REF) {
 			auto &column_name = info.parsed_expressions[i]->Cast<ColumnRefExpression>().GetColumnName();
@@ -203,6 +271,8 @@ optional_ptr<CatalogEntry> SQLiteSchemaEntry::CreateIndex(CatalogTransaction tra
 }
 
 string GetCreateViewSQL(CreateViewInfo &info) {
+	KeepColumnNamesForSQLite(*info.query->node);
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(*info.query->node, QuoteColumnReferencesForSQLite);
 	string sql;
 	sql = "CREATE VIEW ";
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {

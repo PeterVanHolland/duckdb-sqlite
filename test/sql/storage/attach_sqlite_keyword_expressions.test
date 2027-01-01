@@ -1,0 +1,140 @@
+# name: test/sql/storage/attach_sqlite_keyword_expressions.test
+# description: Columns named like a keyword that only SQLite has are quoted in the expressions sent to SQLite
+# group: [storage]
+
+require sqlite_scanner
+
+statement ok
+ATTACH '{TEST_DIR}/attach_sqlite_keyword_expressions.db' AS s (TYPE SQLITE)
+
+# generated columns and constraints over such columns
+statement ok
+CREATE TABLE s.t (autoincrement VARCHAR CHECK (autoincrement <> 'a'),
+	"current_date" VARCHAR CHECK ("current_date" <> 'a'), g VARCHAR GENERATED ALWAYS AS (autoincrement || 'x'),
+	h VARCHAR GENERATED ALWAYS AS ("current_date" || 'y'))
+
+statement ok
+INSERT INTO s.t VALUES ('b', 'c')
+
+statement error
+INSERT INTO s.t VALUES ('a', 'c')
+----
+CHECK constraint failed
+
+statement error
+INSERT INTO s.t VALUES ('b', 'a')
+----
+CHECK constraint failed
+
+query II
+SELECT * FROM sqlite_query('s', 'SELECT g, h FROM t')
+----
+bx	cy
+
+# indexes over expressions
+statement ok
+CREATE INDEX i ON s.main.t (lower(autoincrement))
+
+statement ok
+CREATE UNIQUE INDEX u ON s.main.t (("current_date" || 'z'))
+
+statement error
+INSERT INTO s.t VALUES ('d', 'c')
+----
+UNIQUE constraint failed
+
+# a view, also when SQLite itself reads it
+statement ok
+CREATE VIEW s.v AS SELECT "current_date" AS d, t.autoincrement FROM s.t WHERE "current_date" <> 'zz'
+
+query II
+SELECT * FROM s.v
+----
+c	b
+
+query II
+SELECT * FROM sqlite_query('s', 'SELECT * FROM v')
+----
+c	b
+
+statement ok
+CREATE VIEW s.w AS SELECT (SELECT max(autoincrement) FROM s.t)
+
+query I
+SELECT * FROM sqlite_query('s', 'SELECT "(SELECT max(autoincrement) FROM t)" FROM w')
+----
+b
+
+query I
+SELECT unnest(string_split(sql, ' AS ')) FROM sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name = ''w''')
+----
+CREATE VIEW w
+SELECT (SELECT max("autoincrement")
+"max(autoincrement)" FROM t)
+"(SELECT max(autoincrement) FROM t)"
+
+# SQLite names a result column after the text of its expression
+statement ok
+CREATE VIEW s.n AS SELECT q."lower(autoincrement)" AS l FROM (SELECT lower(autoincrement) FROM s.t) q
+
+query I
+SELECT * FROM sqlite_query('s', 'SELECT * FROM n')
+----
+b
+
+query I
+SELECT l FROM s.n
+----
+b
+
+query I
+SELECT unnest(string_split(sql, ' FROM ')) FROM sqlite_query('s', 'SELECT sql FROM sqlite_master WHERE name = ''n''')
+----
+CREATE VIEW n AS SELECT q."lower(autoincrement)" AS l
+(SELECT lower("autoincrement") AS "lower(autoincrement)"
+t) AS q
+
+# DuckDB names a CASE with an operand by another text than it prints
+statement ok
+CREATE VIEW s.c AS SELECT CASE autoincrement WHEN 'b' THEN 1 WHEN 'c' THEN 2 ELSE 0 END FROM s.t
+
+query I
+SELECT (SELECT column_name FROM (DESCRIBE s.c)) = (SELECT column_name FROM (DESCRIBE SELECT
+	CASE autoincrement WHEN 'b' THEN 1 WHEN 'c' THEN 2 ELSE 0 END FROM s.t))
+----
+true
+
+query I
+SELECT * FROM sqlite_query('s', 'SELECT * FROM c')
+----
+1
+
+# a name without characters is quoted
+statement ok
+CREATE TABLE s.e ("" INTEGER, k INTEGER)
+
+statement ok
+INSERT INTO s.e VALUES (1, 2)
+
+statement ok
+CREATE VIEW s.x AS SELECT "" + k AS p, k + 1 FROM s.e
+
+query II
+SELECT * FROM sqlite_query('s', 'SELECT p, "(k + 1)" FROM x')
+----
+3	3
+
+# an alias stays and an expression gets none when the quotes do not change its text
+statement ok
+CREATE VIEW s.a AS SELECT lower(autoincrement) AS low FROM s.t
+
+query I
+SELECT sql FROM sqlite_query('s',
+	'SELECT sql FROM sqlite_master WHERE name IN (''a'', ''e'', ''i'', ''u'', ''v'', ''x'') ORDER BY name')
+----
+CREATE VIEW a AS SELECT lower("autoincrement") AS low FROM t
+CREATE TABLE e("" BIGINT, k BIGINT)
+CREATE INDEX i ON t(lower("autoincrement"))
+CREATE UNIQUE INDEX u ON t(("current_date" || 'z'))
+CREATE VIEW v AS SELECT "current_date" AS d, t."autoincrement" FROM t WHERE ("current_date" != 'zz')
+CREATE VIEW x AS SELECT ("" + k) AS p, (k + 1) FROM e
