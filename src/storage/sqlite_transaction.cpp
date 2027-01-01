@@ -449,7 +449,13 @@ SQLiteViewQuery::SQLiteViewQuery(ClientContext &context, SQLiteDB &db, SQLiteCat
 			computes_values |= !view.evaluated_by_sqlite || view.has_repeated_names;
 			casts_to_other_types |= view.casts_to_other_types;
 			calls_user_functions |= view.calls_user_functions;
-			for (auto &type : view.GetColumnInfo()->types) {
+			auto columns = view.GetColumnInfo();
+			if (!columns) {
+				// SQLite cannot read the view, so its types are not known
+				computes_values = true;
+				return;
+			}
+			for (auto &type : columns->types) {
 				// SQLite compares the values as they are, DuckDB converts them to such a type first
 				computes_values |= type != LogicalType::VARCHAR;
 			}
@@ -882,9 +888,14 @@ static bool TryEvaluateInSQLite(ClientContext &context, SQLiteCatalog &catalog, 
 	return !ComputesDates(*plan) && !(written_by_duckdb && HasCorrelatedSubquery(*plan));
 }
 
+//! Whether neither DuckDB nor SQLite could read the view when it was loaded
+static bool IsUnreadableView(CatalogEntry &entry) {
+	return entry.type == CatalogType::VIEW_ENTRY && !entry.Cast<ViewCatalogEntry>().GetColumnInfo();
+}
+
 optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &context, const string &entry_name) {
 	auto entry = catalog_map->GetEntry(entry_name);
-	if (entry) {
+	if (entry && !IsUnreadableView(*entry)) {
 		return entry;
 	}
 	// catalog entry not found - look up table in main SQLite database
@@ -948,7 +959,12 @@ optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &con
 			auto view_def = StringUtil::Format(
 			    "CREATE VIEW %s AS FROM sqlite_query(%s, %s%s)", SQLIdentifier(entry_name),
 			    SQLString(sqlite_catalog.GetName().GetIdentifierName()), SQLString(view_sql), arguments);
-			view_info = CreateViewInfo::FromCreateView(context, sqlite_catalog.GetMainSchema(), view_def);
+			try {
+				view_info = CreateViewInfo::FromCreateView(context, sqlite_catalog.GetMainSchema(), view_def);
+			} catch (std::exception &) {
+				// SQLite cannot read the view either, it stays unbound and a read of it raises the error
+				view_info = ParseCreateView(context, view_def);
+			}
 			qualified_query.reset();
 		}
 		view_info->internal = false;
@@ -976,6 +992,10 @@ optional_ptr<CatalogEntry> SQLiteTransaction::GetCatalogEntry(ClientContext &con
 	}
 	default:
 		throw InternalException("Unrecognized catalog entry type");
+	}
+	if (entry && !IsUnreadableView(*result)) {
+		// the view can be read now, the views over it are loaded again
+		catalog_map->EraseEntry(entry_name);
 	}
 	return catalog_map->InsertEntry(entry_name, std::move(result));
 }
