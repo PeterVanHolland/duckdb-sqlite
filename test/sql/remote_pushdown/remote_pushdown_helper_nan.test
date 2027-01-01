@@ -1,0 +1,47 @@
+# name: test/sql/remote_pushdown/remote_pushdown_helper_nan.test
+# description: The functions of the remote pushdown that return a double raise an error for a NaN
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH ':memory:' AS s (TYPE SQLITE)
+
+# the bits of a NaN
+statement error
+FROM sqlite_query('s', 'SELECT duckdb_double(0x7ff8000000000000)')
+----
+NaN cannot be represented in SQLite
+
+# infinity minus infinity, infinity plus minus infinity, infinity times zero
+statement error
+FROM sqlite_query('s', 'SELECT duckdb_subtract(1e999, 1e999, ''BIGINT'')')
+----
+NaN cannot be represented in SQLite
+
+statement error
+FROM sqlite_query('s', 'SELECT duckdb_add(1e999, -1e999, ''BIGINT'')')
+----
+NaN cannot be represented in SQLite
+
+statement error
+FROM sqlite_query('s', 'SELECT duckdb_multiply(1e999, 0, ''BIGINT'')')
+----
+NaN cannot be represented in SQLite
+
+# other doubles are returned as they are
+query TTTT
+FROM sqlite_query('s', 'SELECT duckdb_double(0x3ff8000000000000), duckdb_subtract(1e999, 1, ''BIGINT''),
+	duckdb_add(1.5, 2, ''BIGINT''), duckdb_multiply(1.5, 2, ''BIGINT'')')
+----
+1.5	Inf	3.5	3.0
+
+query T
+FROM sqlite_query('s', 'SELECT duckdb_double(-0x10000000000000)')
+----
+-Inf

@@ -502,6 +502,10 @@ static double SQLiteDoubleArgument(sqlite3_value *value) {
 }
 
 static void SQLiteSetDouble(sqlite3_context *context, double value) {
+	if (!std::isnan(value)) {
+		sqlite3_result_double(context, value);
+		return;
+	}
 	SQLiteFunctions::SetResult(context, Value::DOUBLE(value));
 }
 
@@ -738,7 +742,7 @@ static void SQLiteIntegerArithmeticFunction(sqlite3_context *context, int argc, 
 		// other values are computed like SQLite's operator does
 		double x = sqlite3_value_double(argv[0]);
 		double y = sqlite3_value_double(argv[1]);
-		sqlite3_result_double(context, OP == '+' ? x + y : OP == '-' ? x - y : x * y);
+		SQLiteRunFunction(context, [&]() { SQLiteSetDouble(context, OP == '+' ? x + y : OP == '-' ? x - y : x * y); });
 		return;
 	}
 	SQLiteRunFunction(context, [&]() {
@@ -815,7 +819,7 @@ static void SQLiteDoubleFunction(sqlite3_context *context, int argc, sqlite3_val
 	int64_t bits = sqlite3_value_int64(argv[0]);
 	double value;
 	memcpy(&value, &bits, sizeof(value));
-	sqlite3_result_double(context, value);
+	SQLiteRunFunction(context, [&]() { SQLiteSetDouble(context, value); });
 }
 
 //! duckdb_divide(x, y) - a floating point division (e.g. by a signed zero)
