@@ -454,15 +454,7 @@ string SQLiteSQLWriter::WriteViewRef(const BaseTableRef &ref, ViewCatalogEntry &
 }
 
 bool SQLiteSQLWriter::IsCTEReference(const BaseTableRef &ref) {
-	if (ref.GetQualifiedName().Path().size() > 1) {
-		return false;
-	}
-	for (auto &scope : cte_scopes) {
-		if (scope.get().map.find(ref.Table()) != scope.get().map.end()) {
-			return true;
-		}
-	}
-	return false;
+	return ref.GetQualifiedName().Path().size() <= 1 && FindCTE(ref);
 }
 
 void SQLiteSQLWriter::CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables,
@@ -829,16 +821,20 @@ vector<LogicalType> SQLiteSQLWriter::InferQueryTypesCached(const QueryNode &node
 	return entry->second.first;
 }
 
-vector<LogicalType> SQLiteSQLWriter::InferCTETypes(const BaseTableRef &ref, vector<string> &names) {
+optional_ptr<const CommonTableExpressionInfo> SQLiteSQLWriter::FindCTE(const BaseTableRef &ref) {
 	// the innermost CTE of the name
-	optional_ptr<const CommonTableExpressionInfo> cte;
-	for (idx_t i = cte_scopes.size(); i > 0 && !cte; i--) {
+	for (idx_t i = cte_scopes.size(); i > 0; i--) {
 		auto &map = cte_scopes[i - 1].get().map;
 		auto entry = map.find(ref.Table());
 		if (entry != map.end()) {
-			cte = entry->second.get();
+			return entry->second.get();
 		}
 	}
+	return nullptr;
+}
+
+vector<LogicalType> SQLiteSQLWriter::InferCTETypes(const BaseTableRef &ref, vector<string> &names) {
+	auto cte = FindCTE(ref);
 	if (!cte) {
 		return vector<LogicalType>();
 	}
@@ -3515,6 +3511,37 @@ static string SQLiteColumnRead(const SQLiteTableEntry &table, const ColumnDefini
 	}
 }
 
+//! SQLite puts a CTE or subquery that is read once into the query that reads it and copies the expression of a
+//! column to every reference, so a chain that reads each column twice doubles the copies at every step. A query
+//! with a result column of more than this many column references is left to DuckDB
+static constexpr idx_t SQLITE_MAX_FLATTENED_WIDTH = 100000;
+
+//! Counts the quoted names of written SQL from a position on, an upper bound of its column references
+static idx_t SQLiteCountReferences(const string &sql, idx_t start) {
+	idx_t count = 0;
+	for (idx_t i = start; i < sql.size(); i++) {
+		auto quote = sql[i];
+		if (quote != '"' && quote != '\'') {
+			continue;
+		}
+		// skip to the closing quote, a doubled quote is part of the name or the literal
+		for (i++; i < sql.size(); i++) {
+			if (sql[i] != quote) {
+				continue;
+			}
+			if (i + 1 >= sql.size() || sql[i + 1] != quote) {
+				break;
+			}
+			i++;
+		}
+		// the qualifier of a column is part of its reference
+		if (quote == '"' && (i + 1 >= sql.size() || sql[i + 1] != '.')) {
+			count++;
+		}
+	}
+	return count;
+}
+
 string SQLiteSQLWriter::WriteColumnAliases(const string &relation, const vector<Identifier> &aliases,
                                            const vector<string> &names, const string &alias) {
 	if (aliases.size() > names.size()) {
@@ -3533,6 +3560,10 @@ string SQLiteSQLWriter::WriteBaseTableRef(const BaseTableRef &ref) {
 	if (IsCTEReference(ref)) {
 		auto name = WriteIdentifier(ref.Table());
 		auto alias = ref.alias.empty() ? name : WriteIdentifier(ref.alias);
+		auto width = cte_widths.find(FindCTE(ref).get());
+		if (width != cte_widths.end()) {
+			from_width = MaxValue(from_width, width->second);
+		}
 		if (!ref.column_name_alias.empty()) {
 			vector<string> names;
 			InferCTETypes(ref, names);
@@ -3662,6 +3693,7 @@ string SQLiteSQLWriter::WriteTableRef(const TableRef &ref) {
 	case TableReferenceType::SUBQUERY: {
 		auto &subquery = ref.Cast<SubqueryRef>();
 		auto query = "(" + WriteQueryNode(*subquery.subquery->node) + ")";
+		from_width = MaxValue(from_width, flattened_width);
 		string alias;
 		if (subquery.alias.empty()) {
 			alias = "unnamed_subquery";
@@ -3882,6 +3914,9 @@ string SQLiteSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 			break;
 		}
 		result += "(" + WriteQueryNode(*cte.query_node) + ")";
+		// SQLite computes a materialized CTE once, the width is kept under the CTE of the scope that references find
+		auto &scope_cte = *cte_scopes.back().get().map.find(kv.first)->second;
+		cte_widths[&scope_cte] = cte.materialized == CTEMaterialize::CTE_MATERIALIZE_ALWAYS ? 1 : flattened_width;
 		first_cte = false;
 	}
 	result += " ";
@@ -4256,14 +4291,24 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 			break;
 		}
 	}
+	idx_t references = 0;
+	idx_t subquery_width = 0;
+	auto outer_entry_width = entry_width;
 	for (idx_t i = 0; i < node.select_list.size(); i++) {
 		if (i > 0) {
 			result += ", ";
 		}
+		auto entry_start = result.size();
+		entry_width = 0;
 		auto &select_expr = *node.select_list[i];
 		result_value = result_values && SQLiteIsResultValue(select_expr);
 		result += WriteExpression(select_expr);
 		result_value = false;
+		// a star stands for the columns of the FROM clause
+		auto is_star = select_expr.GetExpressionClass() == ExpressionClass::STAR;
+		references = MaxValue(references, SQLiteCountReferences(result, entry_start) + (is_star ? 1 : 0));
+		// the subqueries of the entry are copied with it
+		subquery_width = MaxValue(subquery_width, entry_width);
 		if (!select_expr.GetAlias().empty()) {
 			result += " AS " + WriteIdentifier(select_expr.GetAlias());
 		} else if (select_expr.GetExpressionClass() != ExpressionClass::STAR &&
@@ -4272,9 +4317,19 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 			result += " AS " + WriteIdentifier(select_expr.ToString());
 		}
 	}
+	auto outer_from_width = from_width;
+	from_width = 1;
 	if (node.from_table && node.from_table->type != TableReferenceType::EMPTY_FROM) {
 		result += " FROM " + WriteTableRef(*node.from_table);
 	}
+	// every reference of an entry becomes a copy of the column behind it
+	auto width = references * from_width + subquery_width;
+	if (width > SQLITE_MAX_FLATTENED_WIDTH && !create_table_as) {
+		throw SQLitePushdownNotSupported("a chain of CTEs or subqueries that SQLite would merge into a result column "
+		                                 "of more than " +
+		                                 to_string(SQLITE_MAX_FLATTENED_WIDTH) + " column references");
+	}
+	from_width = outer_from_width;
 	if (node.where_clause) {
 		result += " WHERE " + WriteCondition(*node.where_clause);
 	}
@@ -4300,6 +4355,8 @@ string SQLiteSQLWriter::WriteExpandedSelectNode(const SelectNode &node) {
 		throw InternalException("SQLiteSQLWriter: SAMPLE should have been blocked by SupportsPushdown");
 	}
 	result += WriteResultModifiers(node);
+	flattened_width = MaxValue<idx_t>(width, 1);
+	entry_width = outer_entry_width + flattened_width;
 	table_scopes.pop_back();
 	return result;
 }
@@ -4393,6 +4450,7 @@ string SQLiteSQLWriter::WriteSetOperationNode(const SetOperationNode &node) {
 		throw SQLitePushdownNotSupported("cannot determine the types of a set operation");
 	}
 	string result = WriteCTEMap(node.cte_map);
+	idx_t width = 1;
 	for (idx_t i = 0; i < node.children.size(); i++) {
 		if (i > 0) {
 			switch (node.setop_type) {
@@ -4417,8 +4475,10 @@ string SQLiteSQLWriter::WriteSetOperationNode(const SetOperationNode &node) {
 		} else {
 			result += WriteSetOperationChild(*node.children[i]);
 		}
+		width = MaxValue(width, flattened_width);
 	}
 	result += WriteResultModifiers(node);
+	flattened_width = width;
 	return result;
 }
 
