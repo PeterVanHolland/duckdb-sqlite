@@ -149,6 +149,12 @@ private:
 	void VerifyEntryExists(CatalogType type, const QualifiedName &name);
 	string WriteUpdateNode(const UpdateQueryNode &node);
 	string WriteDeleteNode(const DeleteQueryNode &node);
+	//! What DuckDB reduces an expression to whatever its columns hold
+	enum class ReducedCondition : uint8_t { UNKNOWN, IS_FALSE, IS_TRUE, IS_NULL };
+	static ReducedCondition ReduceCondition(ExpressionType type, const vector<ReducedCondition> &operands);
+	//! Collects the target columns that DuckDB still reads for an expression
+	ReducedCondition CollectReachedColumns(ParsedExpression &expr, vector<string> &names);
+	void RemoveUnreachedColumns(const UpdateQueryNode &node);
 	string WriteInsertNode(const InsertQueryNode &node);
 	string WriteOnConflict(const OnConflictInfo &info, SQLiteTableEntry &table, const Identifier &target_binding,
 	                       const vector<reference<const ColumnDefinition>> &columns,
@@ -263,6 +269,8 @@ private:
 	vector<Identifier> dml_bindings;
 	//! The columns of the target of the DML statement that the statement reads
 	case_insensitive_set_t dml_read_columns;
+	//! The columns among them that a subquery reads
+	case_insensitive_set_t dml_subquery_columns;
 	idx_t dml_scope = 0;
 	//! The query whose rows are returned to DuckDB, which reads its sums and casts that SQLite cannot represent as text
 	optional_ptr<const QueryNode> result_node;
