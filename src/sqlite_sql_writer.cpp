@@ -7,6 +7,7 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -1323,6 +1324,9 @@ string SQLiteSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
 		if (column) {
 			dml_read_columns.insert(column->Name().GetIdentifierName());
 			auto read = SQLiteColumnRead(*dml_target, *column, result);
+			if (table_scopes.size() > dml_scope) {
+				dml_subquery_columns.insert(column->Name().GetIdentifierName());
+			}
 			if (!read.empty()) {
 				if (column->Type().id() == LogicalTypeId::DATE || column->Type().id() == LogicalTypeId::TIMESTAMP) {
 					RequireExtensionFunctions("reading a " + column->Type().ToString() + " column");
@@ -4590,6 +4594,141 @@ string SQLiteSQLWriter::WriteDMLCondition(const string &condition) {
 	return " WHERE " + (result.empty() ? condition : condition + " AND " + result);
 }
 
+SQLiteSQLWriter::ReducedCondition SQLiteSQLWriter::ReduceCondition(ExpressionType type,
+                                                                   const vector<ReducedCondition> &operands) {
+	auto has_operand = [&](ReducedCondition operand) {
+		return std::find(operands.begin(), operands.end(), operand) != operands.end();
+	};
+	switch (type) {
+	case ExpressionType::CONJUNCTION_AND:
+	case ExpressionType::CONJUNCTION_OR: {
+		// the ending value first, then an unreduced operand, then a NULL
+		bool is_or = type == ExpressionType::CONJUNCTION_OR;
+		auto ends = is_or ? ReducedCondition::IS_TRUE : ReducedCondition::IS_FALSE;
+		for (auto condition : {ends, ReducedCondition::UNKNOWN, ReducedCondition::IS_NULL}) {
+			if (has_operand(condition)) {
+				return condition;
+			}
+		}
+		return is_or ? ReducedCondition::IS_FALSE : ReducedCondition::IS_TRUE;
+	}
+	case ExpressionType::COMPARE_EQUAL:
+	case ExpressionType::COMPARE_NOTEQUAL:
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return has_operand(ReducedCondition::IS_NULL) ? ReducedCondition::IS_NULL : ReducedCondition::UNKNOWN;
+	case ExpressionType::OPERATOR_NOT:
+		if (operands[0] == ReducedCondition::IS_TRUE) {
+			return ReducedCondition::IS_FALSE;
+		}
+		return operands[0] == ReducedCondition::IS_FALSE ? ReducedCondition::IS_TRUE : operands[0];
+	case ExpressionType::OPERATOR_IS_NULL:
+	case ExpressionType::OPERATOR_IS_NOT_NULL: {
+		if (operands[0] == ReducedCondition::UNKNOWN) {
+			return ReducedCondition::UNKNOWN;
+		}
+		bool is_null = operands[0] == ReducedCondition::IS_NULL;
+		bool result = is_null == (type == ExpressionType::OPERATOR_IS_NULL);
+		return result ? ReducedCondition::IS_TRUE : ReducedCondition::IS_FALSE;
+	}
+	default:
+		return ReducedCondition::UNKNOWN;
+	}
+}
+
+SQLiteSQLWriter::ReducedCondition SQLiteSQLWriter::CollectReachedColumns(ParsedExpression &expr,
+                                                                         vector<string> &names) {
+	Value value;
+	if (SQLiteCapabilities::TryGetConstantValue(expr, value)) {
+		if (value.IsNull()) {
+			return ReducedCondition::IS_NULL;
+		}
+		auto condition = value.DefaultTryCastAs(LogicalType::BOOLEAN);
+		if (!condition || condition->IsNull()) {
+			return ReducedCondition::UNKNOWN;
+		}
+		return BooleanValue::Get(*condition) ? ReducedCondition::IS_TRUE : ReducedCondition::IS_FALSE;
+	}
+	auto result = ReducedCondition::UNKNOWN;
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::COLUMN_REF: {
+		auto column = ResolveTargetColumn(expr.Cast<ColumnRefExpression>());
+		if (column) {
+			names.push_back(column->Name().GetIdentifierName());
+		}
+		break;
+	}
+	case ExpressionClass::SUBQUERY: {
+		// DuckDB keeps the subquery of a removed expression and reads its operand
+		vector<string> operand_names;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](ParsedExpression &child) { CollectReachedColumns(child, operand_names); });
+		dml_subquery_columns.insert(operand_names.begin(), operand_names.end());
+		break;
+	}
+	case ExpressionClass::CASE: {
+		auto &case_expr = expr.Cast<CaseExpression>();
+		vector<string> unreached;
+		bool is_reached = true;
+		// every condition so far is reduced
+		bool is_reduced = true;
+		for (auto &check : case_expr.CaseChecks()) {
+			auto condition = CollectReachedColumns(*check.when_expr, is_reached ? names : unreached);
+			bool has_result =
+			    is_reached && condition != ReducedCondition::IS_FALSE && condition != ReducedCondition::IS_NULL;
+			auto then_result = CollectReachedColumns(*check.then_expr, has_result ? names : unreached);
+			if (has_result && is_reduced && condition == ReducedCondition::IS_TRUE) {
+				result = then_result;
+			}
+			is_reduced = is_reduced && condition != ReducedCondition::UNKNOWN;
+			is_reached = is_reached && condition != ReducedCondition::IS_TRUE;
+		}
+		auto else_result = CollectReachedColumns(*case_expr.ElseMutable(), is_reached ? names : unreached);
+		if (is_reached && is_reduced) {
+			result = else_result;
+		}
+		break;
+	}
+	default: {
+		auto first_name = names.size();
+		vector<ReducedCondition> operands;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](ParsedExpression &child) { operands.push_back(CollectReachedColumns(child, names)); });
+		result = ReduceCondition(expr.GetExpressionType(), operands);
+		if (result != ReducedCondition::UNKNOWN) {
+			names.resize(first_name);
+		}
+		break;
+	}
+	}
+	return result;
+}
+
+void SQLiteSQLWriter::RemoveUnreachedColumns(const UpdateQueryNode &node) {
+	if (Optimizer::OptimizerDisabled(context, OptimizerType::EXPRESSION_REWRITER) ||
+	    Optimizer::OptimizerDisabled(context, OptimizerType::UNUSED_COLUMNS)) {
+		// without these passes DuckDB reads every named column
+		return;
+	}
+	vector<string> names;
+	for (auto &expr : node.set_info->expressions) {
+		CollectReachedColumns(*expr, names);
+	}
+	if (node.set_info->condition) {
+		CollectReachedColumns(*node.set_info->condition, names);
+	}
+	names.insert(names.end(), dml_subquery_columns.begin(), dml_subquery_columns.end());
+	case_insensitive_set_t read_columns;
+	for (auto &name : names) {
+		if (dml_read_columns.count(name) > 0) {
+			read_columns.insert(name);
+		}
+	}
+	dml_read_columns = std::move(read_columns);
+}
+
 string SQLiteSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 	auto &table = GetTargetTable(*node.table);
 	string result = WriteCTEMap(node.cte_map);
@@ -4602,6 +4741,7 @@ string SQLiteSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 	dml_bindings = {node.table->alias.empty() ? table.name : node.table->alias};
 	dml_scope = table_scopes.size();
 	dml_read_columns.clear();
+	dml_subquery_columns.clear();
 	result += "UPDATE " + SQLiteWriteTarget(table, node.table->alias);
 	result += " SET " + WriteSetClause(*node.set_info, table);
 	if (node.from_table) {
@@ -4614,6 +4754,8 @@ string SQLiteSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 	if (!node.returning_list.empty() && node.from_table) {
 		throw SQLitePushdownNotSupported("RETURNING in an UPDATE with a FROM clause");
 	}
+	// RETURNING reads its columns whatever the statement reaches
+	RemoveUnreachedColumns(node);
 	auto returning = WriteReturningList(node.returning_list, table);
 	result += WriteDMLCondition(condition) + returning;
 	dml_target = nullptr;
