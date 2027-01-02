@@ -1439,10 +1439,8 @@ bool SQLiteCapabilities::SupportsStatementExpression(ParsedExpression &expr) {
 }
 
 bool SQLiteCapabilities::SupportsStatementQuery(QueryNode &node) {
-	if (!SupportsPushdown(node)) {
-		return false;
-	}
 	bool result = true;
+	// the iterator also visits the subqueries in FROM, the CTEs and the children of a set operation
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    node,
 	    [&](unique_ptr<ParsedExpression> &child) {
@@ -1456,37 +1454,20 @@ bool SQLiteCapabilities::SupportsStatementQuery(QueryNode &node) {
 		    }
 		    if (!SupportsPushdown(ref) || !ref.column_name_alias.empty()) {
 			    result = false;
-		    } else if (ref.type == TableReferenceType::SUBQUERY &&
-		               !SupportsStatementQuery(*ref.Cast<SubqueryRef>().subquery->node)) {
-			    result = false;
 		    } else if (ref.type == TableReferenceType::JOIN &&
 		               ref.Cast<JoinRef>().right->type == TableReferenceType::SUBQUERY) {
 			    // the subquery can refer to the tables before it (LATERAL), which SQLite does not support
 			    result = false;
 		    }
+	    },
+	    [&](QueryNode &child) {
+		    if (child.type != QueryNodeType::SELECT_NODE && child.type != QueryNodeType::SET_OPERATION_NODE) {
+			    result = false;
+		    } else if (result && !SupportsPushdown(child)) {
+			    result = false;
+		    }
 	    });
-	if (!result) {
-		return false;
-	}
-	for (auto &cte : node.cte_map.map) {
-		if (cte.second->query_node && !SupportsStatementQuery(*cte.second->query_node)) {
-			return false;
-		}
-	}
-	switch (node.type) {
-	case QueryNodeType::SELECT_NODE:
-		break;
-	case QueryNodeType::SET_OPERATION_NODE:
-		for (auto &child : node.Cast<SetOperationNode>().children) {
-			if (!SupportsStatementQuery(*child)) {
-				return false;
-			}
-		}
-		break;
-	default:
-		return false;
-	}
-	return true;
+	return result;
 }
 
 //! SQLite databases only have a single schema - a statement naming another schema is executed locally, which raises

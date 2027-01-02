@@ -1,0 +1,111 @@
+# name: test/sql/remote_pushdown/remote_pushdown_nested_subqueries.test
+# description: The check of a pushed CREATE TABLE AS visits every nested subquery once
+# group: [remote_pushdown]
+
+require sqlite_scanner
+
+require-env SQLITE_INTEGRATION_TESTS
+
+statement ok
+SET sqlite_enable_remote_pushdown = true
+
+statement ok
+ATTACH '{TEST_DIR}/remote_pushdown_nested_subqueries.db' AS s (TYPE SQLITE)
+
+statement ok
+CREATE TABLE s.a (i INTEGER)
+
+statement ok
+INSERT INTO s.a VALUES (1), (2)
+
+# a check that visits a subquery once more for every level above it takes minutes for these statements
+set query_timeout 10
+
+# 29 subqueries in FROM, the statement is executed in SQLite as a whole
+query II
+EXPLAIN CREATE TABLE s.nested AS SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT i FROM s.a)))))))))))))))))))))))))))))
+----
+physical_plan	<REGEX>:(?s).*Sqlite Query.*Preliminary Queries:.*CREATE TABLE nested\(i BIGINT\).*INSERT INTO "nested".*
+
+statement ok
+CREATE TABLE s.nested AS SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT * FROM (SELECT * FROM (SELECT i FROM s.a)))))))))))))))))))))))))))))
+
+query I
+SELECT i FROM s.nested ORDER BY i
+----
+1
+2
+
+# 28 joins with a subquery on the left
+statement ok
+CREATE TABLE s.joined AS SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (
+    SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (
+    SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (
+    SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (
+    SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT l.i FROM (SELECT i FROM s.a
+    ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i
+    ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i
+    ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i
+    ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i
+    ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i
+    ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i
+    ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i ) l JOIN s.a r ON l.i = r.i
+
+query I
+SELECT i FROM s.joined ORDER BY i
+----
+1
+2
+
+# an expression that depends on the types at the innermost level, only the query is pushed down
+query II
+EXPLAIN CREATE TABLE s.typed AS SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT * FROM (SELECT i + 1 AS i FROM s.a))))))
+----
+physical_plan	<REGEX>:(?s).*Create Table As.*Sqlite Query.*
+
+statement ok
+CREATE TABLE s.typed AS SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT i + 1 AS i FROM s.a))))))
+
+query I
+SELECT i FROM s.typed ORDER BY i
+----
+2
+3
+
+# the expression stands in a CTE and in a branch of a set operation inside a subquery
+query II
+EXPLAIN CREATE TABLE s.in_cte AS WITH c AS (SELECT i + 1 AS i FROM s.a) SELECT * FROM (SELECT i FROM c) q
+----
+physical_plan	<REGEX>:(?s).*Create Table As.*Sqlite Query.*
+
+query II
+EXPLAIN CREATE TABLE s.in_union AS SELECT * FROM (SELECT i FROM s.a UNION ALL SELECT i + 1 AS i FROM s.a) q
+----
+physical_plan	<REGEX>:(?s).*Create Table As.*Sqlite Query.*
+
+# a clause that SQLite does not have at the innermost level
+query II
+EXPLAIN CREATE TABLE s.sampled AS SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT * FROM (SELECT i FROM s.a USING SAMPLE 100%))))))
+----
+physical_plan	<!REGEX>:(?s).*Preliminary Queries:.*
+
+statement ok
+CREATE TABLE s.sampled AS SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (
+    SELECT i FROM s.a USING SAMPLE 100%))))))
+
+query I
+SELECT i FROM s.sampled ORDER BY i
+----
+1
+2
