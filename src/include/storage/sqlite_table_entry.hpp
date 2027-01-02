@@ -54,7 +54,7 @@ public:
 
 	//! The name by which UPDATE and DELETE address the row ids that a scan of this entry read. Throws if the table
 	//! changed since the entry was read
-	string GetWriteRowIdName(SQLiteDB &db) const;
+	string GetWriteRowIdName(SQLiteDB &db);
 
 	static dbconnector::attached::AttachedTable Lookup(ClientContext &ctx, QualifiedName name);
 

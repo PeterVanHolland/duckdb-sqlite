@@ -110,8 +110,16 @@ static string SqliteGetScanSQL(const SqliteBindData &bind_data, const vector<col
 		return bind_data.sql;
 	}
 	auto col_names = StringUtil::Join(column_ids.data(), column_ids.size(), ", ", [&](const idx_t column_id) {
+		if (column_id == COLUMN_IDENTIFIER_EMPTY) {
+			// the scan needs the rows and none of their values
+			return string("NULL");
+		}
 		if (column_id != (column_t)-1) {
 			return '"' + SQLiteUtils::SanitizeIdentifier(bind_data.names[column_id]) + '"';
+		}
+		if (bind_data.row_id_info.without_rowid) {
+			throw BinderException("Cannot read the row id of SQLite table \"%s\": it is a WITHOUT ROWID table",
+			                      bind_data.table_name);
 		}
 		if (bind_data.rowid_name.empty()) {
 			throw BinderException("Cannot read the row id of SQLite table \"%s\": columns named rowid, _rowid_ and oid "

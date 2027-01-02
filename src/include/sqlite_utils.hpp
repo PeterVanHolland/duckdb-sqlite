@@ -58,6 +58,7 @@ public:
 struct RowIdInfo {
 	optional_idx min_rowid;
 	optional_idx max_rowid;
+	bool without_rowid = false;
 };
 
 } // namespace duckdb

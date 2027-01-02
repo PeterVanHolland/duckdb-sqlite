@@ -69,6 +69,14 @@ void SQLiteTableEntry::BindUpdateConstraints(Binder &, LogicalGet &, LogicalProj
                                              ClientContext &) {
 }
 
+//! A scan that needs no column reads the empty column when it cannot read the row id
+static virtual_column_map_t SqliteNoRowIdVirtualColumns(ClientContext &, optional_ptr<FunctionData>) {
+	virtual_column_map_t result;
+	result.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::ROW_TYPE)));
+	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
+	return result;
+}
+
 TableFunction SQLiteTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
 	auto result = make_uniq<SqliteBindData>();
 	for (auto &col : columns.Logical()) {
@@ -88,6 +96,7 @@ TableFunction SQLiteTableEntry::GetScanFunction(ClientContext &context, unique_p
 	if (!GetRowIdInfo(db, result->row_id_info)) {
 		result->rows_per_group = optional_idx();
 	}
+	bool has_rowid = !rowid_name.empty() && !result->row_id_info.without_rowid;
 
 	int64_t threads = 1;
 	Value threads_val;
@@ -114,6 +123,9 @@ TableFunction SQLiteTableEntry::GetScanFunction(ClientContext &context, unique_p
 
 	bind_data = std::move(result);
 	TableFunction function = SqliteScanFunction();
+	if (!has_rowid) {
+		function.get_virtual_columns = SqliteNoRowIdVirtualColumns;
+	}
 	Value filter_pushdown;
 	if (context.TryGetCurrentSetting("sqlite_enable_filter_pushdown", filter_pushdown)) {
 		function.filter_pushdown = BooleanValue::Get(filter_pushdown);
@@ -141,8 +153,14 @@ TableStorageInfo SQLiteTableEntry::GetStorageInfo(ClientContext &context) {
 	return result;
 }
 
-string SQLiteTableEntry::GetWriteRowIdName(SQLiteDB &db) const {
+string SQLiteTableEntry::GetWriteRowIdName(SQLiteDB &db) {
 	auto table_name = name.GetIdentifierName();
+	RowIdInfo info;
+	GetRowIdInfo(db, info);
+	if (info.without_rowid) {
+		throw BinderException("Cannot address the rows of SQLite table \"%s\": it is a WITHOUT ROWID table",
+		                      table_name);
+	}
 	auto current_rowid_name = db.GetRowIdName(table_name);
 	if (current_rowid_name != rowid_name) {
 		// the scan read the row ids by the name of this entry, which can now address a column
