@@ -600,6 +600,8 @@ bool SQLiteDB::GetRowIdInfo(const string &table_name, const string &rowid_name, 
 	if (!TryPrepare(StringUtil::Format("SELECT (SELECT MIN(%s) FROM \"%s\"), (SELECT MAX(%s) FROM \"%s\")", rowid_name,
 	                                   sanitized_table_name, rowid_name, sanitized_table_name),
 	                stmt)) {
+		// a table that can be read without the row id is a WITHOUT ROWID table
+		row_id_info.without_rowid = TryPrepare(StringUtil::Format("SELECT 1 FROM \"%s\"", sanitized_table_name), stmt);
 		return false;
 	}
 	if (!stmt.Step()) {

@@ -179,6 +179,8 @@ UPDATE sqlite_db.tbl SET name='Woohoo' WHERE id=42;
 DELETE FROM sqlite_db.tbl WHERE id=42;
 ```
 
+`UPDATE`, `DELETE` and `INSERT ... ON CONFLICT` address rows by their SQLite row id. A `WITHOUT ROWID` table has no row id, so these statements raise an error for it unless [remote pushdown](#remote-pushdown) executes them in SQLite.
+
 ###### ALTER TABLE
 ```sql
 ALTER TABLE sqlite_db.tbl ADD COLUMN k INTEGER;
